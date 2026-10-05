@@ -2,6 +2,15 @@ Listen = ":8080"
 ServiceDir = "services"
 ServiceTempDir = "tmp"
 
+[API]
+User    = true
+Group   = true
+Pages   = false
+Access  = false
+Service = true
+Log     = false
+Network = false
+
 [Pages]
   "401" = "/pages/login.html"
 
