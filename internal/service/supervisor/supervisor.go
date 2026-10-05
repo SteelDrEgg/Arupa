@@ -334,6 +334,7 @@ func (r *Supervisor) Stop(name string) error {
 }
 
 func (r *Supervisor) StartConfigured() error {
+	var wg sync.WaitGroup
 	for _, entry := range r.Entries() {
 		if !entry.Config.AutoStart() {
 			r.log.Info("service auto-start disabled by config", "name", entry.Name)
@@ -342,11 +343,14 @@ func (r *Supervisor) StartConfigured() error {
 		if !statusAllowsStart(entry.Status) {
 			continue
 		}
-		if _, err := r.StartByName(entry.Name); err != nil {
-			// StartByName records the load failure with its package path. Continue
-			// starting the kernel even when an individual service is unavailable.
-		}
+		wg.Go(func() {
+			if _, err := r.StartByName(entry.Name); err != nil {
+				// StartByName records the load failure with its package path. Continue
+				// starting the kernel even when an individual service is unavailable.
+			}
+		})
 	}
+	wg.Wait()
 	return nil
 }
 
