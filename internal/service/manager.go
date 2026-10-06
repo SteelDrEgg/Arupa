@@ -77,7 +77,7 @@ func NewManager(opts Options) (*Manager, error) {
 	})
 	api := NewHostAPI(kv, socketBridge, logger)
 	api.SetResourceRegistrar(bindings)
-	loader, err := runner.New(runner.Options{API: api, Bindings: bindings})
+	loader, err := runner.New(runner.Options{API: api, Bindings: bindings, AllowUnpacked: conf.GetAllowUnpacked})
 	if err != nil {
 		return nil, err
 	}
@@ -88,6 +88,7 @@ func NewManager(opts Options) (*Manager, error) {
 			return dir
 		},
 		ServiceConfig:          currentServiceOperationConfig,
+		AllowUnpacked:          conf.GetAllowUnpacked,
 		ServiceAccess:          currentServiceAccess,
 		ConfiguredServiceNames: configuredServiceNames,
 		Catalog:                catalog.New(kv, managerLog),

@@ -227,7 +227,7 @@ func validTOMLKey(key toml.Key) bool {
 		return true
 	}
 	switch ConfigField(key[0]) {
-	case ConfigFieldListen, ConfigFieldTLS, ConfigFieldServiceDir, ConfigFieldServiceTempDir:
+	case ConfigFieldListen, ConfigFieldTLS, ConfigFieldServiceDir, ConfigFieldServiceTempDir, ConfigFieldAllowUnpacked:
 		return len(key) == 1
 	case ConfigFieldLog:
 		if len(key) == 1 {
@@ -394,6 +394,13 @@ func GetRouteAllow() map[string][]string {
 	return cloneStringSlices(configState.current.Route.Allow)
 }
 
+// GetAllowUnpacked reports whether unpacked service directories may be loaded.
+func GetAllowUnpacked() bool {
+	configState.mu.RLock()
+	defer configState.mu.RUnlock()
+	return configState.current.ServiceSystem.AllowUnpacked
+}
+
 // GetServicePaths returns the effective package and extraction directories.
 func GetServicePaths() (serviceDir, serviceTempDir string) {
 	configState.mu.RLock()
@@ -498,6 +505,7 @@ func cloneConfig(cfg Config) Config {
 		ServiceSystem: ServiceSystem{
 			ServiceDir:     cfg.ServiceSystem.ServiceDir,
 			ServiceTempDir: cfg.ServiceSystem.ServiceTempDir,
+			AllowUnpacked:  cfg.ServiceSystem.AllowUnpacked,
 		},
 		Pages: cloneStrings(cfg.Pages),
 	}

@@ -19,6 +19,7 @@ const (
 	ConfigFieldRoute          ConfigField = "Route"
 	ConfigFieldServiceDir     ConfigField = "ServiceDir"
 	ConfigFieldServiceTempDir ConfigField = "ServiceTempDir"
+	ConfigFieldAllowUnpacked  ConfigField = "AllowUnpacked"
 	ConfigFieldServices       ConfigField = "Services"
 	ConfigFieldPages          ConfigField = "Pages"
 )
@@ -257,6 +258,8 @@ func (e *configEditor) apply(operation Operation, segments []string) error {
 		return applyString(&e.next.ServiceSystem.ServiceDir, operation, segments)
 	case ConfigFieldServiceTempDir:
 		return applyString(&e.next.ServiceSystem.ServiceTempDir, operation, segments)
+	case ConfigFieldAllowUnpacked:
+		return applyBool(&e.next.ServiceSystem.AllowUnpacked, operation, segments)
 	case ConfigFieldServices:
 		return e.applyServices(operation, segments[1:])
 	case ConfigFieldPages:

@@ -32,25 +32,45 @@ func (l *Loader) loadStatic(
 	scanned catalog.DiscoveredService,
 	cfg conf.Service,
 	tempDir string,
+	unpacked bool,
 	access func() auth.AccessPolicy,
 ) (*LoadResult, error) {
 	if err := verifyPackageChecksumContext(ctx, scanned.PackagePath, cfg); err != nil {
 		return nil, fmt.Errorf("verify service %q package checksum: %w", scanned.Name, err)
 	}
-	root, err := extractStaticPackage(ctx, tempDir, scanned.PackagePath)
+	var root string
+	var err error
+	var cleanupDirs []string
+	if unpacked {
+		root, err = filepath.Abs(scanned.PackagePath)
+	} else {
+		root, err = extractStaticPackage(ctx, tempDir, scanned.PackagePath)
+		if err == nil {
+			cleanupDirs = []string{root}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-	cleanup := func() { _ = os.RemoveAll(root) }
+	cleanup := func() {
+		for _, dir := range cleanupDirs {
+			_ = os.RemoveAll(dir)
+		}
+	}
 	contentRoot := filepath.Join(root, "Content")
 	manifest, err := readManifest(filepath.Join(root, "manifest.yaml"))
 	if err != nil {
 		cleanup()
 		return nil, err
 	}
-	if _, err := os.Stat(contentRoot); err != nil {
+	contentInfo, err := os.Stat(contentRoot)
+	if err != nil {
 		cleanup()
 		return nil, fmt.Errorf("static service Content directory: %w", err)
+	}
+	if !contentInfo.IsDir() {
+		cleanup()
+		return nil, fmt.Errorf("static service Content path is not a directory")
 	}
 
 	loaded := instance.New(instance.Options{
@@ -59,7 +79,7 @@ func (l *Loader) loadStatic(
 			Type: scanned.Type, Path: scanned.PackagePath,
 		},
 		Access:      access,
-		CleanupDirs: []string{root},
+		CleanupDirs: cleanupDirs,
 	})
 	if err := ctx.Err(); err != nil {
 		cleanup()
@@ -81,7 +101,7 @@ func (l *Loader) loadStatic(
 	if result.Degraded {
 		loaded.MarkDegraded()
 	}
-	return &LoadResult{Loaded: loaded, RootPath: contentRoot}, nil
+	return &LoadResult{Loaded: loaded, RootPath: contentRoot, TempDir: tempDir}, nil
 }
 
 func readManifest(path string) (Manifest, error) {

@@ -1,6 +1,7 @@
 # Service architecture v2
 
-The kernel treats a `.plg` package as a **service**. A service has one runtime
+The kernel treats a `.plg` package, or an unpacked directory when
+`AllowUnpacked = true`, as a **service**. A service has one runtime
 (`static`, `wasm`, or `grpc`), owns zero or more transports, and binds routes to
 those transports. Identity/lifecycle, transport registration, and routing are
 separate layers.
@@ -32,8 +33,9 @@ routes:
       pattern: /
 ```
 
-Static sources are relative to the extracted `Content` directory. Absolute
-paths, traversal, symlinks, and special archive entries are rejected.
+Static sources are relative to the package's `Content` directory. Absolute
+source paths and traversal are rejected. Archive extraction also rejects
+symlinks and special entries.
 
 ## Runtime registration
 

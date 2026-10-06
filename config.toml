@@ -1,6 +1,7 @@
 Listen = ":8080"
 ServiceDir = "services"
 ServiceTempDir = "tmp"
+AllowUnpacked = false
 
 [API]
 User    = true

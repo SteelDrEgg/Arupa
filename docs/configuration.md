@@ -94,6 +94,24 @@ To `conf`, `Services.default` is an ordinary service entry. The Service Manager
 interprets it as the base for a named service. Defining Params on it is allowed
 but discouraged.
 
+`AllowUnpacked` is a top-level kernel setting, defaulting to `false`. When
+enabled, scans also discover unpacked service directories directly under
+`ServiceDir`. Directory names need no extension; identity still comes from
+`info.yaml`. Direct path loads and automatic retries also check the current
+setting before loading a directory.
+
+Unpacked services use their source directory directly, without copying to
+`ServiceTempDir`. Stop, unload, and failed startup never remove that directory.
+The package structure and lifecycle are the same as for `.plg` archives:
+`info.yaml` and `Content/` are required, plus `manifest.yaml` for static services.
+No file watching or automatic reload is enabled. gRPC services still use
+`ServiceTempDir` for their inherited proxy listener.
+
+`Services.<name>.Checksum` verifies archive bytes and cannot be used with an
+unpacked service; a configured checksum (including an inherited one) causes
+the directory load to fail explicitly. Duplicate service names retain the
+existing behavior: the first package in sorted path order wins.
+
 For service inheritance:
 
 - An unset `Allow` inherits the default service value. An explicitly empty
@@ -109,6 +127,7 @@ For service inheritance:
 | `Users`, `Groups`, `Route`, `Pages` | The next authentication or HTTP request |
 | `Services.<name>.Allow` | The next request to that service, including already running services |
 | `ServiceDir` | The next service scan; list, start, and restart scan on demand |
+| `AllowUnpacked` | The next service scan and load; disabling it does not stop running directory services |
 | `ServiceTempDir` | The next service load; a running service keeps its current extraction directory |
 | Service `Restart` | Host boot and the next exit/retry decision; pending retries recheck it before launching |
 | Service `RunAsUser`, `Checksum` | The next start, including an automatic retry |
@@ -120,7 +139,8 @@ effective value with the value actually used by the running component.
 Listen, TLS, and Log are compared with the kernel's startup values. For
 ServiceTempDir, each running service records the directory used when it was
 loaded; the flag remains true until no running service uses a different
-directory.
+directory. Unpacked static and WASM services do not use ServiceTempDir and
+therefore do not require a restart when it changes.
 
 Existing authentication sessions currently remain valid until logout or
 expiry after user configuration changes. The desired invalidation behavior is

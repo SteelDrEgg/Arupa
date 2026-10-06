@@ -50,7 +50,7 @@ func New(kv SystemStore, log *slog.Logger) *Catalog {
 	return &Catalog{kv: kv, log: log}
 }
 
-func (c *Catalog) Discover(dir string) ([]DiscoveredService, error) {
+func (c *Catalog) Discover(dir string, allowUnpacked bool) ([]DiscoveredService, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -62,7 +62,11 @@ func (c *Catalog) Discover(dir string) ([]DiscoveredService, error) {
 
 	var paths []string
 	for _, entry := range entries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".plg" {
+		if entry.IsDir() {
+			if !allowUnpacked {
+				continue
+			}
+		} else if filepath.Ext(entry.Name()) != ".plg" {
 			continue
 		}
 		paths = append(paths, filepath.Join(dir, entry.Name()))
@@ -110,11 +114,29 @@ func ReadInfo(path string) (DiscoveredService, error) {
 	if err != nil {
 		return DiscoveredService{}, fmt.Errorf("stat service package: %w", err)
 	}
-	archive, err := zip.NewReader(file, stat.Size())
-	if err != nil {
-		return DiscoveredService{}, fmt.Errorf("read zip service package: %w", err)
+	var info goservice.Info
+	if stat.IsDir() {
+		data, err := os.ReadFile(filepath.Join(path, "info.yaml"))
+		if err != nil {
+			return DiscoveredService{}, fmt.Errorf("read info.yaml: %w", err)
+		}
+		if err := yaml.Unmarshal(data, &info); err != nil {
+			return DiscoveredService{}, fmt.Errorf("parse info.yaml: %w", err)
+		}
+	} else {
+		info, err = readArchiveInfo(file, stat.Size())
+		if err != nil {
+			return DiscoveredService{}, err
+		}
 	}
+	return validateInfo(info, path)
+}
 
+func readArchiveInfo(file *os.File, size int64) (goservice.Info, error) {
+	archive, err := zip.NewReader(file, size)
+	if err != nil {
+		return goservice.Info{}, fmt.Errorf("read zip service package: %w", err)
+	}
 	var info goservice.Info
 	for _, entry := range archive.File {
 		if filepath.Clean(entry.Name) != "info.yaml" {
@@ -122,19 +144,22 @@ func ReadInfo(path string) (DiscoveredService, error) {
 		}
 		reader, err := entry.Open()
 		if err != nil {
-			return DiscoveredService{}, fmt.Errorf("open info.yaml: %w", err)
+			return goservice.Info{}, fmt.Errorf("open info.yaml: %w", err)
 		}
 		data, err := io.ReadAll(reader)
 		_ = reader.Close()
 		if err != nil {
-			return DiscoveredService{}, fmt.Errorf("read info.yaml: %w", err)
+			return goservice.Info{}, fmt.Errorf("read info.yaml: %w", err)
 		}
 		if err := yaml.Unmarshal(data, &info); err != nil {
-			return DiscoveredService{}, fmt.Errorf("parse info.yaml: %w", err)
+			return goservice.Info{}, fmt.Errorf("parse info.yaml: %w", err)
 		}
 		break
 	}
+	return info, nil
+}
 
+func validateInfo(info goservice.Info, path string) (DiscoveredService, error) {
 	if strings.TrimSpace(info.Name) == "" {
 		return DiscoveredService{}, fmt.Errorf("info.yaml Name is required")
 	}

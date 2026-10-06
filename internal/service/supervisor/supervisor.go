@@ -34,6 +34,7 @@ type Loader interface {
 
 type Options struct {
 	ServiceDir             func() string
+	AllowUnpacked          func() bool
 	ServiceConfig          func(string) (conf.Service, string)
 	ServiceAccess          func(string) auth.AccessPolicy
 	ConfiguredServiceNames func() []string
@@ -60,6 +61,7 @@ type Supervisor struct {
 	log      *slog.Logger
 
 	serviceDir             func() string
+	allowUnpacked          func() bool
 	serviceConfig          func(string) (conf.Service, string)
 	serviceAccess          func(string) auth.AccessPolicy
 	configuredServiceNames func() []string
@@ -131,6 +133,10 @@ func New(opts Options) *Supervisor {
 	if serviceDir == nil {
 		serviceDir = func() string { return "" }
 	}
+	allowUnpacked := opts.AllowUnpacked
+	if allowUnpacked == nil {
+		allowUnpacked = func() bool { return false }
+	}
 	serviceConfig := opts.ServiceConfig
 	if serviceConfig == nil {
 		serviceConfig = func(string) (conf.Service, string) { return conf.Service{}, "" }
@@ -188,6 +194,7 @@ func New(opts Options) *Supervisor {
 		registry:               opts.Registry,
 		log:                    log,
 		serviceDir:             serviceDir,
+		allowUnpacked:          allowUnpacked,
 		serviceConfig:          serviceConfig,
 		serviceAccess:          serviceAccess,
 		configuredServiceNames: configuredServiceNames,
@@ -253,7 +260,7 @@ func (r *Supervisor) Scan() error {
 		return fmt.Errorf("service manager is closed")
 	}
 	serviceDir := strings.TrimSpace(r.serviceDir())
-	discovered, err := r.catalog.Discover(serviceDir)
+	discovered, err := r.catalog.Discover(serviceDir, r.allowUnpacked())
 	if err != nil {
 		return err
 	}
@@ -544,7 +551,6 @@ func (r *Supervisor) attemptLocked(entry *serviceEntry, generation uint64) (*ins
 		return nil, err
 	}
 	entry.status = ServiceStatusStarting
-	entry.loadedTempDir = tempDir
 	entry.nextRetryAt = time.Time{}
 	r.mu.Unlock()
 	ctx, cancel := context.WithTimeout(cycle, r.startTimeout)
@@ -564,6 +570,7 @@ func (r *Supervisor) attemptLocked(entry *serviceEntry, generation uint64) (*ins
 	valid := !r.closing && entry.wanted && entry.generation == generation && cycle.Err() == nil
 	if err == nil && valid {
 		entry.loaded = lp
+		entry.loadedTempDir = result.TempDir
 		entry.startedAt = time.Now()
 		entry.lastError = ""
 		entry.status = ServiceStatusRunning
@@ -749,7 +756,7 @@ func (r *Supervisor) TempDirRequiresRestart(current string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	for _, entry := range r.services {
-		if entry.loaded == nil || !statusIsRunning(entry.currentStatus()) {
+		if entry.loaded == nil || !statusIsRunning(entry.currentStatus()) || entry.loadedTempDir == "" {
 			continue
 		}
 		if filepath.Clean(strings.TrimSpace(entry.loadedTempDir)) != current {

@@ -45,6 +45,8 @@ const defaultRegisterTimeout = 15 * time.Second
 type Options struct {
 	API      *host.API
 	Bindings *binding.Controller
+	// AllowUnpacked is checked on every load. Nil disallows directory packages.
+	AllowUnpacked func() bool
 	// RegisterTimeout bounds Register calls while loading services. A zero value
 	// uses defaultRegisterTimeout; a negative value disables the timeout.
 	RegisterTimeout time.Duration
@@ -54,12 +56,16 @@ type Loader struct {
 	api             *host.API
 	bindings        *binding.Controller
 	registerTimeout time.Duration
+	allowUnpacked   func() bool
 }
 
 type LoadResult struct {
 	Loaded    *instance.Instance
 	RootPath  string
 	RunAsUser string
+	// TempDir is the configured temporary directory actually used by this load.
+	// Empty means the service has no temporary filesystem state.
+	TempDir string
 }
 
 func New(opts Options) (*Loader, error) {
@@ -71,6 +77,7 @@ func New(opts Options) (*Loader, error) {
 		api:             opts.API,
 		bindings:        opts.Bindings,
 		registerTimeout: registerTimeout,
+		allowUnpacked:   opts.AllowUnpacked,
 	}
 	if l.bindings == nil {
 		return nil, fmt.Errorf("binding controller is required")
@@ -92,12 +99,13 @@ func (l *Loader) LoadContext(ctx context.Context, scanned catalog.DiscoveredServ
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	tempDir = strings.TrimSpace(tempDir)
-	if tempDir == "" {
-		return nil, fmt.Errorf("service temp directory is required")
+	stat, err := os.Stat(scanned.PackagePath)
+	if err != nil {
+		return nil, fmt.Errorf("stat service package: %w", err)
 	}
-	if err := os.MkdirAll(tempDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create temp dir: %w", err)
+	unpacked := stat.IsDir()
+	if unpacked && (l.allowUnpacked == nil || !l.allowUnpacked()) {
+		return nil, fmt.Errorf("unpacked service packages are disabled; enable AllowUnpacked to load %q", scanned.PackagePath)
 	}
 	current, err := catalog.ReadInfo(scanned.PackagePath)
 	if err != nil {
@@ -107,8 +115,21 @@ func (l *Loader) LoadContext(ctx context.Context, scanned catalog.DiscoveredServ
 		return nil, fmt.Errorf("service package name changed from %q to %q", scanned.Name, current.Name)
 	}
 	scanned = current
+	// gRPC still needs a temporary directory for its inherited proxy listener.
+	// Unpacked static and WASM services use only their source directories.
+	if !unpacked || scanned.Type == "grpc" {
+		tempDir = strings.TrimSpace(tempDir)
+		if tempDir == "" {
+			return nil, fmt.Errorf("service temp directory is required")
+		}
+		if err := os.MkdirAll(tempDir, 0o755); err != nil {
+			return nil, fmt.Errorf("create temp dir: %w", err)
+		}
+	} else {
+		tempDir = ""
+	}
 	if scanned.Type == "static" {
-		return l.loadStatic(ctx, scanned, cfg, tempDir, access)
+		return l.loadStatic(ctx, scanned, cfg, tempDir, unpacked, access)
 	}
 	if err := verifyPackageChecksumContext(ctx, scanned.PackagePath, cfg); err != nil {
 		return nil, fmt.Errorf("verify service %q package checksum: %w", scanned.Name, err)
@@ -124,6 +145,9 @@ func (l *Loader) LoadContext(ctx context.Context, scanned catalog.DiscoveredServ
 		runAsUser = strings.TrimSpace(cfg.RunAsUser)
 	}
 	var inherited inheritedProxy
+	if unpacked && scanned.Type == "grpc" {
+		inherited.tempDir = tempDir
+	}
 	var prepareErr error
 	scope := l.bindings.Scope(scanned.Name)
 	scopedAPI := l.api.WithResourceRegistrar(scope)
@@ -151,14 +175,19 @@ func (l *Loader) LoadContext(ctx context.Context, scanned catalog.DiscoveredServ
 			closeErr := lp.CloseContext(cleanupCtx)
 			cancel()
 			if closeErr != nil {
-				result = &LoadResult{Loaded: lp, RunAsUser: runAsUser}
+				result = &LoadResult{Loaded: lp, RunAsUser: runAsUser, TempDir: tempDir}
 				loadErr = errors.Join(loadErr, fmt.Errorf("rollback service %q: %w", scanned.Name, closeErr))
 				return
 			}
 		}
 		inherited.cleanup()
 	}()
-	handle, err := loader.LoadContext(ctx, scanned.PackagePath)
+	var handle *goservice.Handle
+	if unpacked {
+		handle, err = loader.LoadDirContext(ctx, scanned.PackagePath, false)
+	} else {
+		handle, err = loader.LoadContext(ctx, scanned.PackagePath)
+	}
 	if handle == nil && err != nil {
 		var rollback *goservice.RollbackError
 		if errors.As(err, &rollback) {
@@ -249,7 +278,7 @@ func (l *Loader) LoadContext(ctx context.Context, scanned catalog.DiscoveredServ
 		return nil, err
 	}
 	lp.UpdateIdentity(reg.Name, reg.Version)
-	return &LoadResult{Loaded: lp, RootPath: handle.RootPath(), RunAsUser: runAsUser}, nil
+	return &LoadResult{Loaded: lp, RootPath: handle.RootPath(), RunAsUser: runAsUser, TempDir: tempDir}, nil
 }
 
 // verifyPackageChecksum verifies the raw .plg archive bytes before the archive
@@ -272,6 +301,13 @@ func verifyPackageChecksumContext(ctx context.Context, path string, cfg conf.Ser
 		return fmt.Errorf("open service package: %w", err)
 	}
 	defer f.Close()
+	stat, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat service package: %w", err)
+	}
+	if stat.IsDir() {
+		return fmt.Errorf("Checksum is not supported for unpacked service packages")
+	}
 
 	hash := sha256.New()
 	if _, err := io.Copy(hash, contextReader{ctx: ctx, reader: f}); err != nil {
@@ -393,6 +429,8 @@ func (l *Loader) connFor(serviceType string, client any) (spec.Conn, error) {
 }
 
 type inheritedProxy struct {
+	// Unpacked services keep owned listener state outside the source package.
+	tempDir    string
 	runtimeDir string
 	path       string
 	listener   inheritedUnixListener
@@ -429,9 +467,20 @@ func (p *inheritedProxy) prepareWith(
 	if listen == nil {
 		return fmt.Errorf("inherited listener factory is unavailable")
 	}
-	p.runtimeDir = filepath.Join(filepath.Dir(config.Cmd.Dir), ".runtime")
-	if err := os.Mkdir(p.runtimeDir, 0o700); err != nil {
-		return err
+	if p.tempDir != "" {
+		tempDir, err := filepath.Abs(p.tempDir)
+		if err != nil {
+			return err
+		}
+		p.runtimeDir, err = os.MkdirTemp(tempDir, "runtime-")
+		if err != nil {
+			return err
+		}
+	} else {
+		p.runtimeDir = filepath.Join(filepath.Dir(config.Cmd.Dir), ".runtime")
+		if err := os.Mkdir(p.runtimeDir, 0o700); err != nil {
+			return err
+		}
 	}
 	if err := os.Chmod(p.runtimeDir, 0o700); err != nil {
 		return err

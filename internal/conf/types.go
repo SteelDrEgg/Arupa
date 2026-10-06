@@ -44,9 +44,13 @@ type RouteConfig struct {
 
 // ServiceSystem holds service manager configuration and per-service policy.
 type ServiceSystem struct {
-	// ServiceDir is the directory scanned for *.plg service packages.
+	// ServiceDir is the directory scanned for service packages.
 	ServiceDir string `toml:",omitempty"`
+	// AllowUnpacked permits loading unpacked service directories in place.
+	// It does not enable file watching or automatic reloads.
+	AllowUnpacked bool `toml:",omitempty"`
 	// ServiceTempDir is where service packages are extracted at load time.
+	// Unpacked gRPC services also place inherited listener state here.
 	ServiceTempDir string `toml:",omitempty"`
 	// Services maps service name to configuration. Names have no special meaning
 	// to conf; the service manager interprets "default" as a runtime base.
@@ -64,6 +68,7 @@ type Service struct {
 	// Checksum is the optional SHA-256 digest of the complete .plg package.
 	// It must use the form "sha256:<64 lowercase-or-uppercase hex digits>".
 	// An empty value disables package integrity checking.
+	// Configured checksums reject unpacked directory packages.
 	Checksum string `json:"checksum,omitempty" toml:",omitempty"`
 	// Allow lists groups that may access the service as a whole. Nil means
 	// unspecified; an explicit empty list leaves the service open.
