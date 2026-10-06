@@ -145,3 +145,11 @@ func (h *API) Log(source, level, message string) {
 		log.Info(message)
 	}
 }
+
+// WithResourceRegistrar returns a session-scoped API without changing the
+// shared configuration, KV store, message dispatcher or params store.
+func (h *API) WithResourceRegistrar(resources spec.ResourceRegistrar) *API {
+	clone := *h
+	clone.resources = resources
+	return &clone
+}

@@ -51,6 +51,7 @@ type EmitInstruction = spec.EmitInstruction
 type ServiceMessage = spec.ServiceMessage
 type ParamsPatch = spec.ParamsPatch
 type ServiceRecord = spec.ServiceRecord
+type ExitResult = spec.ExitResult
 type DiscoveredService = catalog.DiscoveredService
 type ServiceEntry = supervisor.ServiceEntry
 type ServiceStatus = supervisor.ServiceStatus
@@ -62,6 +63,8 @@ const (
 	ServiceStatusDegraded   = supervisor.ServiceStatusDegraded
 	ServiceStatusStopping   = supervisor.ServiceStatusStopping
 	ServiceStatusFailed     = supervisor.ServiceStatusFailed
+	ServiceStatusBackoff    = supervisor.ServiceStatusBackoff
+	ServiceStatusExited     = supervisor.ServiceStatusExited
 )
 
 type serviceConn = spec.Conn

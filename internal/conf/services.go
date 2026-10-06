@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -74,7 +75,8 @@ func (p Service) SHA256Checksum() (digest string, enabled bool, err error) {
 
 // AutoStart reports whether this service config enables automatic startup.
 func (p Service) AutoStart() bool {
-	return parseRestart(p.Restart)
+	policy, err := ParseRestartPolicy(p.Restart)
+	return err == nil && policy.Mode != RestartNo
 }
 
 // Clone returns a deep copy of a service config.
@@ -98,14 +100,50 @@ func cloneService(p Service) Service {
 	return out
 }
 
-// TODO: Change to enum
-func parseRestart(v string) bool {
-	switch strings.ToLower(strings.TrimSpace(v)) {
+type RestartMode string
+
+const (
+	RestartNo        RestartMode = "no"
+	RestartAlways    RestartMode = "always"
+	RestartOnFailure RestartMode = "on-failure"
+)
+
+// RestartPolicy is the parsed service policy. MaxRetries=-1 means unlimited;
+// zero explicitly disables retries. The initial start is not a retry.
+type RestartPolicy struct {
+	Mode       RestartMode
+	MaxRetries int
+}
+
+func ParseRestartPolicy(value string) (RestartPolicy, error) {
+	value = strings.ToLower(strings.TrimSpace(value))
+	switch value {
+	case "", "no", "false", "off", "disable", "disabled", "0":
+		return RestartPolicy{Mode: RestartNo}, nil
 	case "always", "yes", "true", "on", "enable", "enabled", "1":
-		return true
-	default:
-		return false
+		return RestartPolicy{Mode: RestartAlways, MaxRetries: -1}, nil
+	case "on-failure":
+		return RestartPolicy{Mode: RestartOnFailure, MaxRetries: -1}, nil
 	}
+	mode, limit, found := strings.Cut(value, ":")
+	if found && mode == string(RestartOnFailure) && limit != "" {
+		valid := true
+		for _, digit := range limit {
+			if digit < '0' || digit > '9' {
+				valid = false
+			}
+		}
+		count, err := strconv.Atoi(limit)
+		if valid && err == nil {
+			return RestartPolicy{Mode: RestartOnFailure, MaxRetries: count}, nil
+		}
+	}
+	return RestartPolicy{}, fmt.Errorf("must be no, always, or on-failure[:non-negative retries]")
+}
+
+func (p RestartPolicy) AllowsRetry(failed bool, retries int) bool {
+	return (p.Mode == RestartAlways || p.Mode == RestartOnFailure && failed) &&
+		(p.MaxRetries < 0 || retries < p.MaxRetries)
 }
 
 func parseEnvParamReference(raw string) (name string, optional, isReference bool, err error) {

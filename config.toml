@@ -19,5 +19,5 @@ Network = false
 
 [Services]
   [Services.default]
-    Restart = "yes"
+    Restart = "always"
     RunAsUser = ""

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 )
 
 // serviceView is the catalog row returned to the management UI. It combines
@@ -22,6 +23,10 @@ type serviceView struct {
 	Config          serviceConfigView     `json:"config"`
 	Metadata        map[string]any        `json:"metadata,omitempty"`
 	Status          service.ServiceStatus `json:"status"`
+	RetryCount      int                   `json:"retry_count"`
+	NextRetryAt     *time.Time            `json:"next_retry_at,omitempty"`
+	LastExit        *service.ExitResult   `json:"last_exit,omitempty"`
+	LastError       string                `json:"last_error,omitempty"`
 }
 
 // serviceConfigView deliberately keeps Params separate from the normal list
@@ -176,6 +181,7 @@ func newServiceView(entry service.ServiceEntry, include serviceListInclude) serv
 		PackagePath:     entry.PackagePath,
 		Config:          config,
 		Status:          entry.Status,
+		RetryCount:      entry.RetryCount, NextRetryAt: entry.NextRetryAt, LastExit: entry.LastExit, LastError: entry.LastError,
 	}
 	if include.metadata {
 		view.Metadata = entry.Metadata

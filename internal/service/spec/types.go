@@ -8,6 +8,7 @@ package spec
 import (
 	"context"
 	"net/http"
+	"time"
 
 	"arupa/internal/auth"
 )
@@ -162,6 +163,16 @@ type ServiceRecord struct {
 	Transports []Transport `json:"transports,omitempty"`
 	Routes     []Route     `json:"routes,omitempty"`
 }
+
+// ExitResult reports actual backend termination. ExitCode=-1 means a signal
+// or an unavailable numeric exit code. Error does not describe runtime health.
+type ExitResult struct {
+	ExitCode int       `json:"exit_code"`
+	Error    string    `json:"error,omitempty"`
+	ExitedAt time.Time `json:"exited_at"`
+}
+
+func (e ExitResult) Failed() bool { return e.ExitCode != 0 || e.Error != "" }
 
 // Conn is the runtime-neutral connection from the kernel to a service.
 type Conn interface {

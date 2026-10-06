@@ -110,7 +110,8 @@ For service inheritance:
 | `Services.<name>.Allow` | The next request to that service, including already running services |
 | `ServiceDir` | The next service scan; list, start, and restart scan on demand |
 | `ServiceTempDir` | The next service load; a running service keeps its current extraction directory |
-| Service `Restart`, `RunAsUser`, `Checksum` | The next start or explicit restart |
+| Service `Restart` | Host boot and the next exit/retry decision; pending retries recheck it before launching |
+| Service `RunAsUser`, `Checksum` | The next start, including an automatic retry |
 | Service `Params` | The next Params query and the next start; Params already supplied during registration are not pushed into a running service |
 | `Listen`, `TLS`, `Log` | Kernel startup; changing them requires restarting the kernel |
 
@@ -124,3 +125,9 @@ directory.
 Existing authentication sessions currently remain valid until logout or
 expiry after user configuration changes. The desired invalidation behavior is
 intentionally left as a TODO.
+
+Service restart policies are `no`, `always`, and `on-failure[:max-retries]`.
+Always and on-failure also enable host startup. A manual stop suppresses
+automatic restart until another manual start or restart, or a new host process.
+See [service lifecycle](service-architecture.md#lifecycle-and-restart-policy)
+for retry limits, timing, exit classification, and legacy boolean aliases.

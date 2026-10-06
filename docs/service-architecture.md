@@ -56,6 +56,59 @@ unregistered while a route still references it. When a service session exits,
 the kernel forcibly removes all of its routes and transports so dead bindings
 cannot remain.
 
+## Lifecycle and restart policy
+
+`Services.<name>.Restart` selects both host startup behavior and the action
+after a service exits. There is no separate AutoStart configuration field.
+
+| Restart | Start on host boot | Exit code 0 | Abnormal exit or startup failure |
+| --- | --- | --- | --- |
+| `no` | No | Stay stopped | Stay failed |
+| `always` | Yes | Restart | Retry without a limit |
+| `on-failure` | Yes | Stay stopped | Retry without a limit |
+| `on-failure:N` | Yes | Stay stopped | Retry at most N consecutive times |
+
+The initial start does not consume a retry. `on-failure:3` therefore permits
+four attempts in a continuous failure sequence; `on-failure:0` starts on boot
+but does not retry. A service that has registered successfully and run for at
+least 30 seconds resets its consecutive retry budget when it next exits.
+Retry delays grow approximately 1, 2, 4, 8, 16, then 30 seconds, with up to
+20% downward jitter. A manual Start or Restart resets the budget.
+
+Empty Restart defaults to `no` unless inherited from `Services.default`.
+Legacy true aliases (`yes`, `true`, `on`, `enable`, `enabled`, `1`) map to
+`always`; false aliases (`false`, `off`, `disable`, `disabled`, `0`) map to
+`no`. Invalid policies, negative limits, and limits outside the platform's
+integer range are rejected during configuration loading and updates.
+
+gRPC termination is observed through go-plugin's existing process-wait
+notification. The kernel does not poll PIDs or issue health probes. Exit code
+0 is normal; nonzero exits and signal termination are failures. WASM
+`proc_exit` is also reported, including exit code 0. Application/RPC errors,
+HTTP failures, resource-registration degradation, and a live unresponsive
+process do not trigger restart. Static services have no process-exit events,
+but failed static loads follow the same retry policy.
+
+Startup has a 30-second context budget, including a 15-second Register limit.
+Backend cleanup has a 5-second budget. Cleanup failure retains the instance
+and runtime directories, marks the service failed, and blocks replacement
+until Stop or Close successfully retries cleanup.
+
+Manual Stop cancels startup and pending retries and keeps the service stopped
+even under `always`. Manual Restart serializes cleanup and a fresh start and
+also works for stopped or failed services. These manual-stop intentions and
+retry counters are in memory; a new host process applies the boot rules above.
+Close rejects new launches, cancels startup, exit watchers and retry timers,
+waits for active operations, and reports cleanup errors. Old notifications and
+Host resource callbacks cannot mutate a replacement session.
+
+Management responses expose `backoff` and `exited` states alongside the
+existing states, plus `retry_count`, `next_retry_at`, `last_exit`, and
+`last_error`. The current effective policy is checked when deciding to retry
+and again when its timer fires. A policy change does not proactively start or
+stop an existing service. Each launch reads current configuration and package
+metadata; automatic retries can load an updated package at the same path.
+
 ## gRPC proxy listener
 
 Before a gRPC child starts, the kernel creates:

@@ -12,12 +12,15 @@ import (
 )
 
 type Options struct {
-	Connection     spec.Conn
-	Record         *spec.ServiceRecord
-	Access         func() auth.AccessPolicy
-	CloseBackend   func() error
-	StopHostBroker func()
-	CleanupDirs    []string
+	Connection          spec.Conn
+	Record              *spec.ServiceRecord
+	Access              func() auth.AccessPolicy
+	CloseBackend        func() error
+	CloseBackendContext func(context.Context) error
+	Done                <-chan struct{}
+	ExitResult          func() (spec.ExitResult, bool)
+	StopHostBroker      func()
+	CleanupDirs         []string
 }
 
 // Instance is the service runtime session shared through narrow interfaces.
@@ -34,11 +37,17 @@ type Instance struct {
 	cancel    context.CancelFunc
 	degraded  atomic.Bool
 
-	closeOnce      sync.Once
-	closeErr       error
-	closeBackend   func() error
-	stopHostBroker func()
-	cleanupDirs    []string
+	closeOnce           sync.Once
+	closeGate           chan struct{}
+	backendClosed       bool
+	closed              bool
+	revokeOnce          sync.Once
+	closeBackend        func() error
+	closeBackendContext func(context.Context) error
+	done                <-chan struct{}
+	exitResult          func() (spec.ExitResult, bool)
+	stopHostBroker      func()
+	cleanupDirs         []string
 }
 
 func New(options Options) *Instance {
@@ -47,6 +56,7 @@ func New(options Options) *Instance {
 		conn: options.Connection, record: spec.CloneServiceRecord(options.Record),
 		access: options.Access, lifecycle: lifecycle, cancel: cancel,
 		closeBackend: options.CloseBackend, stopHostBroker: options.StopHostBroker,
+		closeBackendContext: options.CloseBackendContext, done: options.Done, exitResult: options.ExitResult,
 		cleanupDirs: append([]string(nil), options.CleanupDirs...),
 	}
 }
@@ -172,29 +182,72 @@ func (i *Instance) InstanceID() string {
 // Revoke stops callbacks before bindings are detached and the backend closes.
 func (i *Instance) Revoke() {
 	if i != nil && i.stopHostBroker != nil {
-		i.stopHostBroker()
+		i.revokeOnce.Do(i.stopHostBroker)
 	}
+}
+
+func (i *Instance) Done() <-chan struct{} {
+	if i == nil {
+		return nil
+	}
+	return i.done
+}
+func (i *Instance) ExitResult() (spec.ExitResult, bool) {
+	if i == nil || i.exitResult == nil {
+		return spec.ExitResult{}, false
+	}
+	return i.exitResult()
 }
 
 // Close terminates backend resources and removes runtime directories once.
 func (i *Instance) Close() error {
+	return i.CloseContext(context.Background())
+}
+
+// CloseContext retains resources on failure so cleanup can be retried safely.
+func (i *Instance) CloseContext(ctx context.Context) error {
 	if i == nil {
 		return nil
 	}
-	i.closeOnce.Do(func() {
-		if i.closeBackend != nil {
-			i.closeErr = i.closeBackend()
+	i.closeOnce.Do(func() { i.closeGate = make(chan struct{}, 1); i.closeGate <- struct{}{} })
+	select {
+	case <-i.closeGate:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { i.closeGate <- struct{}{} }()
+	if i.closed {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	i.Cancel()
+	i.Revoke()
+	if !i.backendClosed {
+		var err error
+		if i.closeBackendContext != nil {
+			err = i.closeBackendContext(ctx)
+		} else if i.closeBackend != nil {
+			err = i.closeBackend()
 		}
-		for _, dir := range i.cleanupDirs {
-			if dir == "" {
-				continue
-			}
-			if err := os.RemoveAll(dir); i.closeErr == nil {
-				i.closeErr = err
+		if err != nil {
+			return err
+		}
+		i.backendClosed = true
+	}
+	for _, dir := range i.cleanupDirs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if dir != "" {
+			if err := os.RemoveAll(dir); err != nil {
+				return err
 			}
 		}
-	})
-	return i.closeErr
+	}
+	i.closed = true
+	return nil
 }
 
 func mergeContext(parent, lifecycle context.Context) (context.Context, context.CancelFunc) {

@@ -212,10 +212,10 @@ func (m *Manager) Stop(name string) error {
 // Restart stops a service when it is running, then starts the latest scanned
 // package for the same name.
 func (m *Manager) Restart(name string) error {
-	if err := m.Stop(name); err != nil {
+	if err := m.runtime.Scan(); err != nil {
 		return err
 	}
-	return m.Start(name)
+	return m.runtime.Restart(name)
 }
 
 // TempDirRequiresRestart reports whether any running service still uses a

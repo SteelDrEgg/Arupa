@@ -18,7 +18,7 @@ import (
 	"arupa/internal/web"
 )
 
-func runServer(logger *slog.Logger) error {
+func runServer(logger *slog.Logger) (runErr error) {
 	serverLog := logger.With("component", "kernel", "from", "server")
 	mux := http.NewServeMux()
 
@@ -55,7 +55,7 @@ func runServer(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	defer sm.Close()
+	defer func() { runErr = errors.Join(runErr, sm.Close()) }()
 	web.StartConfig(mux, applied)
 	web.StartService(mux, sm)
 

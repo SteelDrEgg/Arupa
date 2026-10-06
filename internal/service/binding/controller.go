@@ -73,11 +73,25 @@ func (c *Controller) Detach(owner string) {
 	delete(c.sessions, owner)
 }
 
+// Publish commits the initial projection while excluding concurrent binding
+// mutations. Later mutations can then safely update the published record.
+func (c *Controller) Publish(owner string, publish func(*spec.ServiceRecord)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if session, ok := c.sessions[owner]; ok {
+		publish(session.owner.SnapshotRecord())
+	}
+}
+
 func (c *Controller) RegisterTransport(owner string, declaration spec.Transport) error {
+	return c.registerTransport(owner, declaration, nil)
+}
+
+func (c *Controller) registerTransport(owner string, declaration spec.Transport, scope *Scope) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	session, ok := c.sessions[owner]
-	if !ok {
+	if !ok || scope != nil && (scope.state == nil || scope.state != session.owner) {
 		return fmt.Errorf("service %q has no active session", owner)
 	}
 	if err := c.transports.Register(owner, declaration, transport.Session{
@@ -91,10 +105,14 @@ func (c *Controller) RegisterTransport(owner string, declaration spec.Transport)
 }
 
 func (c *Controller) UnregisterTransport(owner, id string) error {
+	return c.unregisterTransport(owner, id, nil)
+}
+
+func (c *Controller) unregisterTransport(owner string, id string, scope *Scope) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	session, ok := c.sessions[owner]
-	if !ok {
+	if !ok || scope != nil && (scope.state == nil || scope.state != session.owner) {
 		return fmt.Errorf("service %q has no active session", owner)
 	}
 	if c.routes.UsesTransport(owner, strings.TrimSpace(id)) {
@@ -109,10 +127,14 @@ func (c *Controller) UnregisterTransport(owner, id string) error {
 }
 
 func (c *Controller) RegisterRoutes(owner string, declarations []spec.Route) spec.RegistrationResult {
+	return c.registerRoutes(owner, declarations, nil)
+}
+
+func (c *Controller) registerRoutes(owner string, declarations []spec.Route, scope *Scope) spec.RegistrationResult {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	session, ok := c.sessions[owner]
-	if !ok {
+	if !ok || scope != nil && (scope.state == nil || scope.state != session.owner) {
 		return spec.RegistrationResult{
 			Degraded: true,
 			Error:    fmt.Sprintf("service %q has no active session", owner),
@@ -138,10 +160,14 @@ func (c *Controller) RegisterRoutes(owner string, declarations []spec.Route) spe
 }
 
 func (c *Controller) UnregisterRoutes(owner string, ids []string) spec.RegistrationResult {
+	return c.unregisterRoutes(owner, ids, nil)
+}
+
+func (c *Controller) unregisterRoutes(owner string, ids []string, scope *Scope) spec.RegistrationResult {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	session, ok := c.sessions[owner]
-	if !ok {
+	if !ok || scope != nil && (scope.state == nil || scope.state != session.owner) {
 		return spec.RegistrationResult{Error: fmt.Sprintf("service %q has no active session", owner)}
 	}
 	result := spec.RegistrationResult{}
@@ -163,4 +189,43 @@ func (c *Controller) publishOwner(owner spec.BindingOwner) {
 	if c.publish != nil && owner != nil {
 		c.publish(owner)
 	}
+}
+
+// Scope binds Host resource calls to one runtime session. Late callbacks from
+// a terminated backend cannot register resources on a replacement of its name.
+type Scope struct {
+	controller *Controller
+	owner      string
+	state      spec.BindingOwner // protected by controller.mu
+}
+
+func (c *Controller) Scope(owner string) *Scope { return &Scope{controller: c, owner: owner} }
+func (s *Scope) Bind(state spec.BindingOwner) {
+	s.controller.mu.Lock()
+	defer s.controller.mu.Unlock()
+	s.state = state
+}
+func (s *Scope) RegisterTransport(owner string, declaration spec.Transport) error {
+	if owner != s.owner {
+		return fmt.Errorf("invalid binding owner")
+	}
+	return s.controller.registerTransport(owner, declaration, s)
+}
+func (s *Scope) UnregisterTransport(owner, id string) error {
+	if owner != s.owner {
+		return fmt.Errorf("invalid binding owner")
+	}
+	return s.controller.unregisterTransport(owner, id, s)
+}
+func (s *Scope) RegisterRoutes(owner string, declarations []spec.Route) spec.RegistrationResult {
+	if owner != s.owner {
+		return spec.RegistrationResult{Error: "invalid binding owner", Degraded: true}
+	}
+	return s.controller.registerRoutes(owner, declarations, s)
+}
+func (s *Scope) UnregisterRoutes(owner string, ids []string) spec.RegistrationResult {
+	if owner != s.owner {
+		return spec.RegistrationResult{Error: "invalid binding owner"}
+	}
+	return s.controller.unregisterRoutes(owner, ids, s)
 }

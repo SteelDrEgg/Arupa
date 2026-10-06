@@ -203,6 +203,9 @@ func validateLog(logCfg LogConfig) error {
 
 func validateServiceChecksums(services map[string]Service) error {
 	for name, service := range services {
+		if _, err := ParseRestartPolicy(service.Restart); err != nil {
+			return fmt.Errorf("invalid Services.%s.Restart: %w", name, err)
+		}
 		if _, _, err := service.SHA256Checksum(); err != nil {
 			return fmt.Errorf("invalid Services.%s.Checksum: %w", name, err)
 		}

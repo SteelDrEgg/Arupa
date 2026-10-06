@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -26,6 +27,7 @@ import (
 	wasmpb "arupa/servicesdk/wasm/proto"
 
 	goservice "github.com/SteelDrEgg/go-plugin"
+	"github.com/tetratelabs/wazero"
 	"google.golang.org/grpc"
 )
 
@@ -79,12 +81,17 @@ func New(opts Options) (*Loader, error) {
 	return l, nil
 }
 
-func (l *Loader) Load(
-	scanned catalog.DiscoveredService,
-	cfg conf.Service,
-	tempDir string,
-	access func() auth.AccessPolicy,
-) (*LoadResult, error) {
+// Load is retained for callers without a startup context.
+func (l *Loader) Load(scanned catalog.DiscoveredService, cfg conf.Service, tempDir string, access func() auth.AccessPolicy) (*LoadResult, error) {
+	return l.LoadContext(context.Background(), scanned, cfg, tempDir, access)
+}
+
+// LoadContext bounds startup and preserves a handle if rollback fails. Callers
+// must finish cleaning a non-nil Loaded result before attempting another load.
+func (l *Loader) LoadContext(ctx context.Context, scanned catalog.DiscoveredService, cfg conf.Service, tempDir string, access func() auth.AccessPolicy) (result *LoadResult, loadErr error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	tempDir = strings.TrimSpace(tempDir)
 	if tempDir == "" {
 		return nil, fmt.Errorf("service temp directory is required")
@@ -92,145 +99,166 @@ func (l *Loader) Load(
 	if err := os.MkdirAll(tempDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create temp dir: %w", err)
 	}
-	if scanned.Type == "static" {
-		return l.loadStatic(scanned, cfg, tempDir, access)
+	current, err := catalog.ReadInfo(scanned.PackagePath)
+	if err != nil {
+		return nil, err
 	}
-	if err := verifyPackageChecksum(scanned.PackagePath, cfg); err != nil {
+	if current.Name != scanned.Name {
+		return nil, fmt.Errorf("service package name changed from %q to %q", scanned.Name, current.Name)
+	}
+	scanned = current
+	if scanned.Type == "static" {
+		return l.loadStatic(ctx, scanned, cfg, tempDir, access)
+	}
+	if err := verifyPackageChecksumContext(ctx, scanned.PackagePath, cfg); err != nil {
 		return nil, fmt.Errorf("verify service %q package checksum: %w", scanned.Name, err)
 	}
-
 	params, err := cfg.ResolveParams(os.LookupEnv)
 	if err != nil {
 		return nil, fmt.Errorf("resolve params for service %q: %w", scanned.Name, err)
 	}
 	cfg = cfg.Clone()
 	cfg.Params = params
-
 	runAsUser := ""
 	if scanned.Type == "grpc" {
 		runAsUser = strings.TrimSpace(cfg.RunAsUser)
 	}
 	var inherited inheritedProxy
 	var prepareErr error
-	loader, err := l.newInner(tempDir, runAsUser, func(client *goservice.ClientConfig) {
-		if scanned.Type != "grpc" {
+	scope := l.bindings.Scope(scanned.Name)
+	scopedAPI := l.api.WithResourceRegistrar(scope)
+	loader, err := l.newInner(tempDir, runAsUser, scopedAPI, func(client *goservice.ClientConfig) {
+		if scanned.Type == "grpc" {
+			prepareErr = inherited.prepare(client)
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	var lp *instance.Instance
+	attached := false
+	defer func() {
+		if loadErr == nil {
 			return
 		}
-		prepareErr = inherited.prepare(client)
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	handle, err := loader.Load(scanned.PackagePath)
-	inherited.closeParent()
-	if err != nil {
-		inherited.cleanup()
-		return nil, err
-	}
-	if prepareErr != nil {
-		_ = loader.Unload(handle)
-		inherited.cleanup()
-		return nil, fmt.Errorf("prepare inherited proxy listener: %w", prepareErr)
-	}
-
-	info := handle.Info()
-	conn, err := l.connFor(info.Type, handle.Client())
-	if err != nil {
-		_ = loader.Unload(handle)
-		inherited.cleanup()
-		return nil, err
-	}
-
-	instanceID := info.Name
-	if instanceID != scanned.Name {
-		_ = loader.Unload(handle)
-		inherited.cleanup()
-		return nil, fmt.Errorf("service package name changed from %q to %q while loading", scanned.Name, instanceID)
-	}
-
-	record := &spec.ServiceRecord{
-		InstanceID: instanceID, Name: info.Name, Version: info.Version,
-		Type: info.Type, Path: scanned.PackagePath,
-	}
-	var stopHostBroker func()
-	lp := instance.New(instance.Options{
-		Connection: conn,
-		Record:     record,
-		Access:     access,
-		CloseBackend: func() error {
-			return loader.Unload(handle)
-		},
-		StopHostBroker: func() {
-			if stopHostBroker != nil {
-				stopHostBroker()
+		if lp != nil {
+			lp.Cancel()
+			lp.Revoke()
+			if attached {
+				l.bindings.Detach(scanned.Name)
 			}
-		},
-		CleanupDirs: []string{inherited.runtimeDir},
-	})
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			closeErr := lp.CloseContext(cleanupCtx)
+			cancel()
+			if closeErr != nil {
+				result = &LoadResult{Loaded: lp, RunAsUser: runAsUser}
+				loadErr = errors.Join(loadErr, fmt.Errorf("rollback service %q: %w", scanned.Name, closeErr))
+				return
+			}
+		}
+		inherited.cleanup()
+	}()
+	handle, err := loader.LoadContext(ctx, scanned.PackagePath)
+	if handle == nil && err != nil {
+		var rollback *goservice.RollbackError
+		if errors.As(err, &rollback) {
+			handle = rollback.Handle
+		}
+	}
+	inherited.closeParent()
+	var conn spec.Conn
+	var stopHostBroker func()
+	if handle != nil {
+		// Create the cleanup owner immediately, including when the backend returned
+		// a partially rolled-back handle together with a startup error.
+		newInstance := func() *instance.Instance {
+			info := handle.Info()
+			return instance.New(instance.Options{
+				Connection: conn,
+				Record:     &spec.ServiceRecord{InstanceID: scanned.Name, Name: info.Name, Version: info.Version, Type: info.Type, Path: scanned.PackagePath},
+				Access:     access, Done: handle.Done(),
+				ExitResult: func() (spec.ExitResult, bool) {
+					exit, ok := handle.ExitResult()
+					value := spec.ExitResult{ExitCode: exit.ExitCode, ExitedAt: exit.ExitedAt}
+					if exit.Err != nil {
+						value.Error = exit.Err.Error()
+					}
+					return value, ok
+				},
+				CloseBackendContext: func(closeCtx context.Context) error { return loader.UnloadContext(closeCtx, handle) },
+				StopHostBroker: func() {
+					if stopHostBroker != nil {
+						stopHostBroker()
+					}
+				},
+				CleanupDirs: []string{inherited.runtimeDir},
+			})
+		}
+		lp = newInstance()
+		if err != nil {
+			return nil, err
+		}
+		if prepareErr != nil {
+			return nil, fmt.Errorf("prepare inherited proxy listener: %w", prepareErr)
+		}
+		info := handle.Info()
+		if info.Name != scanned.Name {
+			return nil, fmt.Errorf("service package name changed from %q to %q while loading", scanned.Name, info.Name)
+		}
+		conn, err = l.connFor(info.Type, handle.Client())
+		if err != nil {
+			return nil, err
+		}
+		lp = newInstance()
+	} else {
+		return nil, err
+	}
+	req := spec.RegisterRequest{InstanceID: scanned.Name, Params: cfg.Params}
 	inheritedPaths := map[string]string{}
-	req := spec.RegisterRequest{InstanceID: instanceID, Params: cfg.Params}
 	if inherited.path != "" {
 		inheritedPaths["proxy"] = inherited.path
-		req.Listeners = []spec.InheritedListener{{
-			ID: "proxy", FD: inherited.fd, Network: "unix", Address: inherited.path,
-		}}
+		req.Listeners = []spec.InheritedListener{{ID: "proxy", FD: inherited.fd, Network: "unix", Address: inherited.path}}
 	}
-	if err := l.bindings.Attach(instanceID, lp, handle.RootPath(), inheritedPaths); err != nil {
-		lp.Cancel()
-		_ = lp.Close()
-		inherited.cleanup()
+	if err := l.bindings.Attach(scanned.Name, lp, handle.RootPath(), inheritedPaths); err != nil {
 		return nil, err
 	}
-	if info.Type == "grpc" {
+	attached = true
+	scope.Bind(lp)
+	if handle.Info().Type == "grpc" {
 		grpcConnection, ok := conn.(adaptergrpc.Conn)
 		if !ok {
-			l.bindings.Detach(instanceID)
-			lp.Cancel()
-			_ = lp.Close()
-			inherited.cleanup()
 			return nil, fmt.Errorf("gRPC service connection has no broker")
 		}
-		brokerID, stopBroker, err := adaptergrpc.StartHostBroker(grpcConnection.Broker(), l.api, instanceID)
+		brokerID, stopBroker, err := adaptergrpc.StartHostBroker(grpcConnection.Broker(), scopedAPI, scanned.Name)
 		if err != nil {
-			l.bindings.Detach(instanceID)
-			lp.Cancel()
-			_ = lp.Close()
-			inherited.cleanup()
 			return nil, fmt.Errorf("start host broker: %w", err)
 		}
 		stopHostBroker = stopBroker
 		req.HostBrokerID = brokerID
 	}
-
-	registerCtx, cancelRegister := l.registerContext()
+	registerCtx, cancelRegister := l.registerContext(ctx)
 	reg, err := conn.Register(registerCtx, req)
 	cancelRegister()
 	if err != nil {
-		lp.Revoke()
-		l.bindings.Detach(instanceID)
-		lp.Cancel()
-		_ = lp.Close()
-		inherited.cleanup()
-		return nil, fmt.Errorf("register service %q: %w", instanceID, err)
+		return nil, fmt.Errorf("register service %q: %w", scanned.Name, err)
 	}
-	if err := validateRegisterResultIdentity(info, reg); err != nil {
-		lp.Revoke()
-		l.bindings.Detach(instanceID)
-		lp.Cancel()
-		_ = lp.Close()
-		inherited.cleanup()
+	if err := validateRegisterResultIdentity(handle.Info(), reg); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	lp.UpdateIdentity(reg.Name, reg.Version)
-	return &LoadResult{
-		Loaded: lp, RootPath: handle.RootPath(), RunAsUser: runAsUser,
-	}, nil
+	return &LoadResult{Loaded: lp, RootPath: handle.RootPath(), RunAsUser: runAsUser}, nil
 }
 
 // verifyPackageChecksum verifies the raw .plg archive bytes before the archive
 // is extracted or its service code is loaded.
 func verifyPackageChecksum(path string, cfg conf.Service) error {
+	return verifyPackageChecksumContext(context.Background(), path, cfg)
+}
+
+func verifyPackageChecksumContext(ctx context.Context, path string, cfg conf.Service) error {
 	expected, enabled, err := cfg.SHA256Checksum()
 	if err != nil {
 		return fmt.Errorf("invalid configured checksum: %w", err)
@@ -246,7 +274,7 @@ func verifyPackageChecksum(path string, cfg conf.Service) error {
 	defer f.Close()
 
 	hash := sha256.New()
-	if _, err := io.Copy(hash, f); err != nil {
+	if _, err := io.Copy(hash, contextReader{ctx: ctx, reader: f}); err != nil {
 		return fmt.Errorf("hash service package: %w", err)
 	}
 	actual := hex.EncodeToString(hash.Sum(nil))
@@ -285,14 +313,14 @@ func validateRegisterResultIdentity(info goservice.Info, reg *spec.RegisterResul
 }
 
 // registerContext returns the host control-plane context used for Register.
-func (l *Loader) registerContext() (context.Context, context.CancelFunc) {
+func (l *Loader) registerContext(parent context.Context) (context.Context, context.CancelFunc) {
 	if l.registerTimeout <= 0 {
-		return context.Background(), func() {}
+		return context.WithCancel(parent)
 	}
-	return context.WithTimeout(context.Background(), l.registerTimeout)
+	return context.WithTimeout(parent, l.registerTimeout)
 }
 
-func (l *Loader) newInner(tempDir, runAsUser string, override func(*goservice.ClientConfig)) (*goservice.Manager, error) {
+func (l *Loader) newInner(tempDir, runAsUser string, api *host.API, override func(*goservice.ClientConfig)) (*goservice.Manager, error) {
 	return goservice.NewManager(goservice.Config{
 		TempDir: tempDir,
 		GRPC: &goservice.GRPCConfig{
@@ -307,7 +335,9 @@ func (l *Loader) newInner(tempDir, runAsUser string, override func(*goservice.Cl
 			},
 		},
 		WASM: &goservice.WASMConfig{
-			Loader: l.wasmLoader,
+			Loader: func(ctx context.Context, path string, info goservice.Info, cfg *goservice.WASMClientConfig) (any, func(context.Context) error, error) {
+				return l.wasmLoader(ctx, path, info, cfg, api)
+			},
 			ClientConfigOverride: func(cfg *goservice.WASMClientConfig) {
 				cfg.ModuleConfig = cfg.ModuleConfig.WithSysWalltime()
 			},
@@ -315,20 +345,32 @@ func (l *Loader) newInner(tempDir, runAsUser string, override func(*goservice.Cl
 	})
 }
 
-func (l *Loader) wasmLoader(ctx context.Context, modulePath string, info goservice.Info, clientConfig *goservice.WASMClientConfig) (any, func(context.Context) error, error) {
+func (l *Loader) wasmLoader(ctx context.Context, modulePath string, info goservice.Info, clientConfig *goservice.WASMClientConfig, api *host.API) (any, func(context.Context) error, error) {
+	var runtime wazero.Runtime
+	newRuntime := func(ctx context.Context) (wazero.Runtime, error) {
+		created, err := clientConfig.NewRuntime(ctx)
+		runtime = created
+		return created, err
+	}
+	cleanup := func(ctx context.Context) error {
+		if runtime != nil {
+			return runtime.Close(ctx)
+		}
+		return nil
+	}
 	loader, err := wasmpb.NewServicePlugin(
 		ctx,
-		wasmpb.WazeroRuntime(clientConfig.NewRuntime),
+		wasmpb.WazeroRuntime(newRuntime),
 		wasmpb.WazeroModuleConfig(clientConfig.ModuleConfig),
 	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("new wasm loader: %w", err)
 	}
-	client, err := loader.Load(ctx, modulePath, adapterwasm.NewHostFunctions(l.api, info.Name))
+	client, err := loader.Load(ctx, modulePath, adapterwasm.NewHostFunctions(api, info.Name))
 	if err != nil {
-		return nil, nil, fmt.Errorf("load wasm module: %w", err)
+		return nil, cleanup, fmt.Errorf("load wasm module: %w", err)
 	}
-	return client, func(ctx context.Context) error { return client.Close(ctx) }, nil
+	return &observedWASM{Service: client, reportExit: clientConfig.ReportExit}, cleanup, nil
 }
 
 func (l *Loader) connFor(serviceType string, client any) (spec.Conn, error) {
@@ -438,4 +480,18 @@ func (p *inheritedProxy) cleanup() {
 	if p.runtimeDir != "" {
 		_ = os.RemoveAll(p.runtimeDir)
 	}
+}
+
+// contextReader makes archive extraction and checksum streaming cancellable
+// between bounded file reads, rather than only between startup phases.
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r contextReader) Read(buffer []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(buffer)
 }

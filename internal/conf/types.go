@@ -55,8 +55,8 @@ type ServiceSystem struct {
 
 // Service controls runtime behavior from [Services.<name>].
 type Service struct {
-	// Restart controls auto-start behavior at host startup.
-	// Typical values: "always", "yes", "true", "on", "no", "false", "off".
+	// Restart is no, always, or on-failure[:max-retries]. Always and on-failure
+	// also enable startup when the host boots. Legacy boolean aliases are accepted.
 	Restart string `json:"restart" toml:",omitempty"`
 	// RunAsUser controls the OS user used to start gRPC service processes.
 	// Empty means the service runs as the current arupa process user.

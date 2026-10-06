@@ -3,6 +3,7 @@ package runner
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -27,15 +28,16 @@ type Manifest struct {
 }
 
 func (l *Loader) loadStatic(
+	ctx context.Context,
 	scanned catalog.DiscoveredService,
 	cfg conf.Service,
 	tempDir string,
 	access func() auth.AccessPolicy,
 ) (*LoadResult, error) {
-	if err := verifyPackageChecksum(scanned.PackagePath, cfg); err != nil {
+	if err := verifyPackageChecksumContext(ctx, scanned.PackagePath, cfg); err != nil {
 		return nil, fmt.Errorf("verify service %q package checksum: %w", scanned.Name, err)
 	}
-	root, err := extractStaticPackage(tempDir, scanned.PackagePath)
+	root, err := extractStaticPackage(ctx, tempDir, scanned.PackagePath)
 	if err != nil {
 		return nil, err
 	}
@@ -59,6 +61,10 @@ func (l *Loader) loadStatic(
 		Access:      access,
 		CleanupDirs: []string{root},
 	})
+	if err := ctx.Err(); err != nil {
+		cleanup()
+		return nil, err
+	}
 	if err := l.bindings.Attach(scanned.Name, loaded, contentRoot, nil); err != nil {
 		loaded.Cancel()
 		cleanup()
@@ -95,7 +101,7 @@ func readManifest(path string) (Manifest, error) {
 	return manifest, nil
 }
 
-func extractStaticPackage(tempDir, packagePath string) (string, error) {
+func extractStaticPackage(ctx context.Context, tempDir, packagePath string) (string, error) {
 	archive, err := zip.OpenReader(packagePath)
 	if err != nil {
 		return "", fmt.Errorf("open static service package: %w", err)
@@ -110,6 +116,10 @@ func extractStaticPackage(tempDir, packagePath string) (string, error) {
 		return "", err
 	}
 	for _, entry := range archive.File {
+		if err := ctx.Err(); err != nil {
+			_ = os.RemoveAll(root)
+			return "", err
+		}
 		clean := filepath.Clean(entry.Name)
 		if clean == "." || filepath.IsAbs(clean) || clean == ".." ||
 			strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
@@ -152,7 +162,7 @@ func extractStaticPackage(tempDir, packagePath string) (string, error) {
 			_ = os.RemoveAll(root)
 			return "", err
 		}
-		_, copyErr := io.Copy(destination, source)
+		_, copyErr := io.Copy(destination, contextReader{ctx: ctx, reader: source})
 		closeErr := destination.Close()
 		_ = source.Close()
 		if copyErr != nil {

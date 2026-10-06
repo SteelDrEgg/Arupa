@@ -81,6 +81,13 @@ capability.
 | `GET`, `PATCH`, `DELETE` | `/api/service/config/{name}` | Manage an explicit service override |
 | `GET`, `PATCH` | `/api/service/params/{name}` | Read or patch explicit Params |
 
+Discovered-service and service-detail rows include `status` and `retry_count`,
+plus optional `next_retry_at`, `last_exit` (`exit_code`, `error`, `exited_at`)
+and `last_error`. `backoff` means automatic retry is scheduled; `exited` means
+normal termination without a scheduled retry. Failed cleanup remains `failed`
+and must complete before a replacement can start. Stop also cancels startup
+and scheduled retries; Restart can start a stopped or failed service.
+
 ServiceTempDir responses contain `requires_restart`, which is true when at
 least one running service was loaded with a different directory. Params PATCH
 accepts `set` and `remove`; the resulting conf operations are applied in one
