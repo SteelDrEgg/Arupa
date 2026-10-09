@@ -104,6 +104,8 @@ Unpacked services use their source directory directly, without copying to
 `ServiceTempDir`. Stop, unload, and failed startup never remove that directory.
 The package structure and lifecycle are the same as for `.plg` archives:
 `info.yaml` and `Content/` are required, plus `manifest.yaml` for static services.
+The Host file API creates a private, temporary Content copy on first use, even
+for unpacked services; its writes never modify the source directory.
 No file watching or automatic reload is enabled. gRPC services still use
 `ServiceTempDir` for their inherited proxy listener.
 
@@ -116,6 +118,8 @@ For service inheritance:
 
 - An unset `Allow` inherits the default service value. An explicitly empty
   `Allow = []` overrides it and leaves the service open.
+- An unset `Volumes` inherits the default list. `Volumes = []` grants no named
+  volumes. The implicit, unnamed Content volume remains available.
 - Empty or whitespace-only `RunAsUser` and `Checksum` do not override inherited
   values.
 - Params are merged by key and the named service wins.
@@ -130,7 +134,8 @@ For service inheritance:
 | `AllowUnpacked` | The next service scan and load; disabling it does not stop running directory services |
 | `ServiceTempDir` | The next service load; a running service keeps its current extraction directory |
 | Service `Restart` | Host boot and the next exit/retry decision; pending retries recheck it before launching |
-| Service `RunAsUser`, `Checksum` | The next start, including an automatic retry |
+| `Volumes`, service `Volumes`, file access `RunAsUser` | The next open or path operation; existing file handles are unchanged |
+| gRPC process `RunAsUser`, service `Checksum` | The next start, including an automatic retry |
 | Service `Params` | The next Params query and the next start; Params already supplied during registration are not pushed into a running service |
 | `Listen`, `TLS`, `Log` | Kernel startup; changing them requires restarting the kernel |
 
@@ -151,3 +156,39 @@ Always and on-failure also enable host startup. A manual stop suppresses
 automatic restart until another manual start or restart, or a new host process.
 See [service lifecycle](service-architecture.md#lifecycle-and-restart-policy)
 for retry limits, timing, exit classification, and legacy boolean aliases.
+
+## Host volumes
+
+```toml
+[Volumes]
+logs = "/srv/arupa/logs"
+settings = "/etc/arupa/settings.json"
+
+[Services.worker]
+Volumes = ["logs", "settings"]
+RunAsUser = "worker"
+```
+
+Volume values are host paths; directories and regular files are detected by the
+kernel. Relative paths use the kernel working directory. Create directory roots
+before use; a missing root can be created as a single file using a creating mode.
+An empty or whitespace-only configured name/path, an empty service volume name,
+or a reference to an undefined volume is invalid. A named service's `Volumes`
+replaces the entire inherited list. Configuration reload/update publishes the
+whole change atomically.
+
+Services select a volume alias and a relative path. The empty alias always
+selects their private Content copy; it must not be configured or granted, and
+`ListVolumes` omits it. Content writes are removed on service cleanup. Source
+packages and unpacked source directories are preserved. The temporary copy is
+created lazily in the session's ServiceTempDir (or the OS temporary directory
+when the loader has no configured temporary path).
+
+`RunAsUser` also controls Host file access for WASM and gRPC. Unix helpers perform
+operations with actual UID, GID and supplementary groups when a different user
+is selected; switching requires OS privileges. Files created through those
+helpers belong to that user. Content is initially owned by the identity selected
+on first access. A later identity change does not change existing file ownership
+or permissions. Windows currently supports the kernel's current identity only;
+non-empty RunAsUser for file access returns UNSUPPORTED. See
+[the file API](service-files.md) for modes, limits and failure behavior.

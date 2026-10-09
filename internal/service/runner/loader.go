@@ -20,6 +20,7 @@ import (
 	adapterwasm "arupa/internal/service/adapter/wasm"
 	"arupa/internal/service/binding"
 	"arupa/internal/service/catalog"
+	"arupa/internal/service/files"
 	"arupa/internal/service/host"
 	"arupa/internal/service/instance"
 	"arupa/internal/service/spec"
@@ -114,6 +115,7 @@ func (l *Loader) LoadContext(ctx context.Context, scanned catalog.DiscoveredServ
 	if current.Name != scanned.Name {
 		return nil, fmt.Errorf("service package name changed from %q to %q", scanned.Name, current.Name)
 	}
+	contentTempDir := strings.TrimSpace(tempDir)
 	scanned = current
 	// gRPC still needs a temporary directory for its inherited proxy listener.
 	// Unpacked static and WASM services use only their source directories.
@@ -150,7 +152,8 @@ func (l *Loader) LoadContext(ctx context.Context, scanned catalog.DiscoveredServ
 	}
 	var prepareErr error
 	scope := l.bindings.Scope(scanned.Name)
-	scopedAPI := l.api.WithResourceRegistrar(scope)
+	fileSession := files.NewSession(func() (map[string]string, string) { return conf.GetFileAccess(scanned.Name) }, contentTempDir)
+	scopedAPI := l.api.WithResourceRegistrar(scope).WithFiles(fileSession)
 	loader, err := l.newInner(tempDir, runAsUser, scopedAPI, func(client *goservice.ClientConfig) {
 		if scanned.Type == "grpc" {
 			prepareErr = inherited.prepare(client)
@@ -180,6 +183,7 @@ func (l *Loader) LoadContext(ctx context.Context, scanned catalog.DiscoveredServ
 				return
 			}
 		}
+		fileSession.Close()
 		inherited.cleanup()
 	}()
 	var handle *goservice.Handle
@@ -215,6 +219,8 @@ func (l *Loader) LoadContext(ctx context.Context, scanned catalog.DiscoveredServ
 					return value, ok
 				},
 				CloseBackendContext: func(closeCtx context.Context) error { return loader.UnloadContext(closeCtx, handle) },
+				RevokeFiles:         fileSession.Revoke,
+				CloseFilesContext:   fileSession.CloseContext,
 				StopHostBroker: func() {
 					if stopHostBroker != nil {
 						stopHostBroker()
@@ -242,6 +248,7 @@ func (l *Loader) LoadContext(ctx context.Context, scanned catalog.DiscoveredServ
 	} else {
 		return nil, err
 	}
+	fileSession.SetContent(handle.RootPath())
 	req := spec.RegisterRequest{InstanceID: scanned.Name, Params: cfg.Params}
 	inheritedPaths := map[string]string{}
 	if inherited.path != "" {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 
+	"arupa/internal/service/files"
 	"arupa/internal/service/spec"
 )
 
@@ -19,6 +20,7 @@ type KV interface {
 
 // API is the backend-neutral Host implementation.
 type API struct {
+	files      *files.Session
 	kv         KV
 	emitter    spec.Emitter
 	dispatcher spec.MessageDispatcher
@@ -152,4 +154,17 @@ func (h *API) WithResourceRegistrar(resources spec.ResourceRegistrar) *API {
 	clone := *h
 	clone.resources = resources
 	return &clone
+}
+
+// WithFiles installs the file capability for one authenticated runtime session.
+func (h *API) WithFiles(session *files.Session) *API {
+	clone := *h
+	clone.files = session
+	return &clone
+}
+func (h *API) Files(ctx context.Context, request files.Request) files.Reply {
+	if h.files == nil {
+		return files.Reply{Error: &files.Error{Code: files.Closed, Message: "service file session is unavailable"}}
+	}
+	return h.files.Do(ctx, request)
 }

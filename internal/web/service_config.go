@@ -23,6 +23,7 @@ type serviceConfigPatch struct {
 	RunAsUser optionalField[string]   `json:"run_as_user"`
 	Checksum  optionalField[string]   `json:"checksum"`
 	Allow     optionalField[[]string] `json:"allow"`
+	Volumes   optionalField[[]string] `json:"volumes"`
 }
 
 type serviceConfigResponse struct {
@@ -32,6 +33,7 @@ type serviceConfigResponse struct {
 	RunAsUser  string   `json:"run_as_user,omitempty"`
 	Checksum   string   `json:"checksum,omitempty"`
 	Allow      []string `json:"allow"`
+	Volumes    []string `json:"volumes"`
 }
 
 type serviceParamsPatch struct {
@@ -172,6 +174,14 @@ func handlePatchServiceEntryConfig(w http.ResponseWriter, r *http.Request) {
 			operations = append(operations, conf.Set(path, append([]string(nil), request.Allow.Value...)))
 		}
 	}
+	if request.Volumes.Present {
+		path := conf.JoinPath("Services", name, "Volumes")
+		if request.Volumes.Null {
+			operations = append(operations, conf.Remove(path))
+		} else {
+			operations = append(operations, conf.Set(path, append([]string{}, request.Volumes.Value...)))
+		}
+	}
 	if len(operations) == 0 {
 		_ = netx.WriteBadRequest(w, "At least one service config field is required")
 		return
@@ -204,7 +214,7 @@ func newServiceConfigResponse(name string, config conf.Service, configured bool)
 	return serviceConfigResponse{
 		Name: name, Configured: configured, Restart: config.Restart,
 		RunAsUser: config.RunAsUser, Checksum: config.Checksum,
-		Allow: allow,
+		Allow: allow, Volumes: config.Volumes,
 	}
 }
 

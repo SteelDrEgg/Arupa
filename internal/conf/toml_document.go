@@ -116,6 +116,9 @@ func tomlServiceValue(service Service) map[string]any {
 	if service.Allow != nil {
 		out[string(ServiceFieldAllow)] = service.Allow
 	}
+	if service.Volumes != nil {
+		out[string(ServiceFieldVolumes)] = service.Volumes
+	}
 	if service.Params != nil {
 		out[string(ServiceFieldParams)] = service.Params
 	}

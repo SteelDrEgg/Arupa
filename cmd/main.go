@@ -7,9 +7,13 @@ import (
 
 	"arupa/internal/conf"
 	"arupa/internal/logx"
+	"arupa/internal/service/files"
 )
 
 func main() {
+	if files.ServeHelper(os.Args[1:]) {
+		return
+	}
 	bootstrapLogger := logx.New(conf.LogConfig{}, os.Stdout)
 	slog.SetDefault(bootstrapLogger)
 

@@ -19,6 +19,8 @@ type Options struct {
 	CloseBackendContext func(context.Context) error
 	Done                <-chan struct{}
 	ExitResult          func() (spec.ExitResult, bool)
+	RevokeFiles         func()
+	CloseFilesContext   func(context.Context) error
 	StopHostBroker      func()
 	CleanupDirs         []string
 }
@@ -46,6 +48,8 @@ type Instance struct {
 	closeBackendContext func(context.Context) error
 	done                <-chan struct{}
 	exitResult          func() (spec.ExitResult, bool)
+	revokeFiles         func()
+	closeFilesContext   func(context.Context) error
 	stopHostBroker      func()
 	cleanupDirs         []string
 }
@@ -57,6 +61,7 @@ func New(options Options) *Instance {
 		access: options.Access, lifecycle: lifecycle, cancel: cancel,
 		closeBackend: options.CloseBackend, stopHostBroker: options.StopHostBroker,
 		closeBackendContext: options.CloseBackendContext, done: options.Done, exitResult: options.ExitResult,
+		revokeFiles: options.RevokeFiles, closeFilesContext: options.CloseFilesContext,
 		cleanupDirs: append([]string(nil), options.CleanupDirs...),
 	}
 }
@@ -181,8 +186,15 @@ func (i *Instance) InstanceID() string {
 
 // Revoke stops callbacks before bindings are detached and the backend closes.
 func (i *Instance) Revoke() {
-	if i != nil && i.stopHostBroker != nil {
-		i.revokeOnce.Do(i.stopHostBroker)
+	if i != nil {
+		i.revokeOnce.Do(func() {
+			if i.revokeFiles != nil {
+				i.revokeFiles()
+			}
+			if i.stopHostBroker != nil {
+				i.stopHostBroker()
+			}
+		})
 	}
 }
 
@@ -235,6 +247,11 @@ func (i *Instance) CloseContext(ctx context.Context) error {
 			return err
 		}
 		i.backendClosed = true
+	}
+	if i.closeFilesContext != nil {
+		if err := i.closeFilesContext(ctx); err != nil {
+			return err
+		}
 	}
 	for _, dir := range i.cleanupDirs {
 		if err := ctx.Err(); err != nil {

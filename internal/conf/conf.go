@@ -162,6 +162,7 @@ func decodeConfig(source []byte) (Config, error) {
 func persistLocked(source []byte) error {
 	// TODO: define cross-process coordination before a standalone CLI writes
 	// the same config file concurrently with the kernel.
+	// Windows can't use renameio
 	if err := renameio.WriteFile(configState.path, source, 0o600); err != nil {
 		return fmt.Errorf("replace config file: %w", err)
 	}
@@ -173,6 +174,9 @@ func validateConfig(cfg Config) error {
 		return err
 	}
 	if err := validateLog(resolveLog(cfg.Log)); err != nil {
+		return err
+	}
+	if err := validateVolumes(cfg); err != nil {
 		return err
 	}
 	return validateServiceChecksums(cfg.ServiceSystem.Services)
@@ -249,7 +253,7 @@ func validTOMLKey(key toml.Key) bool {
 		default:
 			return false
 		}
-	case ConfigFieldUsers, ConfigFieldGroups, ConfigFieldPages:
+	case ConfigFieldUsers, ConfigFieldGroups, ConfigFieldPages, ConfigFieldVolumes:
 		return len(key) == 1 || len(key) == 2
 	case ConfigFieldRoute:
 		if len(key) == 1 {
@@ -261,7 +265,7 @@ func validTOMLKey(key toml.Key) bool {
 			return true
 		}
 		switch ServiceField(key[2]) {
-		case ServiceFieldRestart, ServiceFieldRunAsUser, ServiceFieldChecksum, ServiceFieldAllow:
+		case ServiceFieldRestart, ServiceFieldRunAsUser, ServiceFieldChecksum, ServiceFieldAllow, ServiceFieldVolumes:
 			return len(key) == 3
 		case ServiceFieldParams:
 			return len(key) == 3 || len(key) == 4
@@ -507,7 +511,8 @@ func cloneConfig(cfg Config) Config {
 			ServiceTempDir: cfg.ServiceSystem.ServiceTempDir,
 			AllowUnpacked:  cfg.ServiceSystem.AllowUnpacked,
 		},
-		Pages: cloneStrings(cfg.Pages),
+		Pages:   cloneStrings(cfg.Pages),
+		Volumes: cloneStrings(cfg.Volumes),
 	}
 	if cfg.ServiceSystem.Services != nil {
 		out.ServiceSystem.Services = make(map[string]Service, len(cfg.ServiceSystem.Services))

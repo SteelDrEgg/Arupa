@@ -36,6 +36,7 @@ type serviceConfigView struct {
 	RunAsUser string            `json:"run_as_user,omitempty"`
 	Checksum  string            `json:"checksum,omitempty"`
 	Allow     []string          `json:"allow,omitempty"`
+	Volumes   []string          `json:"volumes"`
 	Params    map[string]string `json:"params,omitempty"`
 }
 
@@ -167,6 +168,7 @@ func newServiceView(entry service.ServiceEntry, include serviceListInclude) serv
 		RunAsUser: entry.Config.RunAsUser,
 		Checksum:  entry.Config.Checksum,
 		Allow:     entry.Config.Allow,
+		Volumes:   entry.Config.Volumes,
 	}
 	if include.params {
 		config.Params = entry.Config.Params

@@ -22,6 +22,7 @@ const (
 	ConfigFieldAllowUnpacked  ConfigField = "AllowUnpacked"
 	ConfigFieldServices       ConfigField = "Services"
 	ConfigFieldPages          ConfigField = "Pages"
+	ConfigFieldVolumes        ConfigField = "Volumes"
 )
 
 type APICapability string
@@ -57,6 +58,7 @@ const (
 	ServiceFieldChecksum  ServiceField = "Checksum"
 	ServiceFieldAllow     ServiceField = "Allow"
 	ServiceFieldParams    ServiceField = "Params"
+	ServiceFieldVolumes   ServiceField = "Volumes"
 )
 
 type OperationType uint8
@@ -262,6 +264,8 @@ func (e *configEditor) apply(operation Operation, segments []string) error {
 		return applyBool(&e.next.ServiceSystem.AllowUnpacked, operation, segments)
 	case ConfigFieldServices:
 		return e.applyServices(operation, segments[1:])
+	case ConfigFieldVolumes:
+		return e.applyVolumes(operation, segments[1:])
 	case ConfigFieldPages:
 		return e.applyPages(operation, segments[1:])
 	default:
@@ -605,9 +609,9 @@ func (e *configEditor) applyServiceField(name string, operation Operation, segme
 		if err := applyString(&service.Checksum, operation, segments); err != nil {
 			return err
 		}
-	case ServiceFieldAllow:
+	case ServiceFieldAllow, ServiceFieldVolumes:
 		if len(segments) != 1 {
-			return fmt.Errorf("Allow must be replaced as a complete array")
+			return fmt.Errorf("%s must be replaced as a complete array", segments[0])
 		}
 		switch operation.Type {
 		case OperationSet:
@@ -615,9 +619,17 @@ func (e *configEditor) applyServiceField(name string, operation Operation, segme
 			if !ok {
 				return fmt.Errorf("expected []string, got %T", operation.Value)
 			}
-			service.Allow = cloneSlice(value)
+			if ServiceField(segments[0]) == ServiceFieldVolumes {
+				service.Volumes = cloneSlice(value)
+			} else {
+				service.Allow = cloneSlice(value)
+			}
 		case OperationRemove:
-			service.Allow = nil
+			if ServiceField(segments[0]) == ServiceFieldVolumes {
+				service.Volumes = nil
+			} else {
+				service.Allow = nil
+			}
 		default:
 			return fmt.Errorf("unknown operation type %d", operation.Type)
 		}

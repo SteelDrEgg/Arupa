@@ -90,6 +90,7 @@ func cloneService(p Service) Service {
 		RunAsUser: p.RunAsUser,
 		Checksum:  p.Checksum,
 		Allow:     cloneSlice(p.Allow),
+		Volumes:   cloneSlice(p.Volumes),
 	}
 	if p.Params != nil {
 		out.Params = make(map[string]string, len(p.Params))

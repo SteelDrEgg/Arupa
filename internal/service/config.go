@@ -65,6 +65,9 @@ func mergeServiceConfig(base, override conf.Service) conf.Service {
 	if override.Allow != nil {
 		base.Allow = append([]string{}, override.Allow...)
 	}
+	if override.Volumes != nil {
+		base.Volumes = append([]string{}, override.Volumes...)
+	}
 	if len(override.Params) > 0 {
 		if base.Params == nil {
 			base.Params = make(map[string]string)

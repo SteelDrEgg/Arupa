@@ -37,6 +37,7 @@ message HTTPResponse {
   bytes body = 3;
 }
 
+// Socket will be deprecated in the future
 message SocketEvent {
   string route_id = 1;
   string namespace = 2;
@@ -222,6 +223,66 @@ message LogRequest {
 }
 message LogReply {}
 
+
+// File operations are binary, unary and bounded to 1 MiB per read/write.
+// Volume "" is the private, temporary Content copy; ListVolumes omits it.
+enum FileErrorCode {
+  FILE_ERROR_CODE_UNSPECIFIED = 0;
+  FILE_ERROR_CODE_NOT_FOUND = 1;
+  FILE_ERROR_CODE_PERMISSION_DENIED = 2;
+  FILE_ERROR_CODE_ALREADY_EXISTS = 3;
+  FILE_ERROR_CODE_INVALID_ARGUMENT = 4;
+  FILE_ERROR_CODE_TOO_LARGE = 5;
+  FILE_ERROR_CODE_IO = 6;
+  FILE_ERROR_CODE_CLOSED = 7;
+  FILE_ERROR_CODE_UNSUPPORTED = 8;
+  FILE_ERROR_CODE_RESOURCE_EXHAUSTED = 9;
+}
+message FileError { FileErrorCode code = 1; string message = 2; }
+enum FileMode {
+  FILE_MODE_UNSPECIFIED = 0;
+  FILE_MODE_R = 1;
+  FILE_MODE_R_PLUS = 2;
+  FILE_MODE_W = 3;
+  FILE_MODE_W_PLUS = 4;
+  FILE_MODE_A = 5;
+  FILE_MODE_A_PLUS = 6;
+  FILE_MODE_X = 7;
+  FILE_MODE_X_PLUS = 8;
+}
+enum FilePositionBase { FILE_POSITION_BASE_START = 0; FILE_POSITION_BASE_END = 1; }
+message FilePosition { FilePositionBase base = 1; sint64 offset = 2; }
+message FileInfo { string name = 1; int64 size = 2; bool is_dir = 3; int64 modified_unix_nano = 4; }
+message ListVolumesRequest {}
+message ListVolumesReply { repeated string names = 1; FileError error = 2; }
+// Paths use '/' on every platform, are relative to the volume, and cannot escape it.
+// For a single-file volume, the path must be empty or ".".
+message OpenFileRequest { string volume = 1; string path = 2; FileMode mode = 3; }
+message OpenFileReply { string handle = 1; FileError error = 2; }
+message ReadFileRequest { string handle = 1; FilePosition position = 2; uint32 length = 3; }
+message ReadFileReply { bytes data = 1; bool eof = 2; FileError error = 3; }
+// Append handles require an absent position. Other writes require a position.
+// Partial writes are retained, and written is meaningful even on error.
+message WriteFileRequest { string handle = 1; FilePosition position = 2; bytes data = 3; }
+message WriteFileReply { uint32 written = 1; FileError error = 2; }
+message CloseFileRequest { string handle = 1; }
+message FileOperationReply { FileError error = 1; }
+message StatFileRequest { string handle = 1; }
+message StatFileReply { FileInfo info = 1; FileError error = 2; }
+message ResizeFileRequest { string handle = 1; int64 size = 2; }
+message SyncFileRequest { string handle = 1; }
+message StatPathRequest { string volume = 1; string path = 2; }
+message StatPathReply { FileInfo info = 1; FileError error = 2; }
+// Entries are sorted by name. Resume with next_after; an empty value means done.
+// A changing directory may cause entries to be skipped or repeated across pages.
+message ReadDirRequest { string volume = 1; string path = 2; string after = 3; uint32 limit = 4; }
+message ReadDirReply { repeated FileInfo entries = 1; string next_after = 2; FileError error = 3; }
+message MkdirRequest { string volume = 1; string path = 2; bool parents = 3; }
+// Remove deletes a file or an empty directory; it never recursively deletes.
+message RemoveRequest { string volume = 1; string path = 2; }
+// Rename stays within one directory volume; native replacement semantics apply.
+message RenameRequest { string volume = 1; string old_path = 2; string new_path = 3; }
+
 // go:plugin type=plugin version=2
 service Service {
   rpc Register(RegisterRequest) returns (RegisterReply);
@@ -245,4 +306,17 @@ service Host {
   rpc RegisterRoutes(RegisterRoutesRequest) returns (RegistrationReply);
   rpc UnregisterRoutes(UnregisterRoutesRequest) returns (RegistrationReply);
   rpc Log(LogRequest) returns (LogReply);
+  rpc ListVolumes(ListVolumesRequest) returns (ListVolumesReply);
+  rpc OpenFile(OpenFileRequest) returns (OpenFileReply);
+  rpc ReadFile(ReadFileRequest) returns (ReadFileReply);
+  rpc WriteFile(WriteFileRequest) returns (WriteFileReply);
+  rpc CloseFile(CloseFileRequest) returns (FileOperationReply);
+  rpc StatFile(StatFileRequest) returns (StatFileReply);
+  rpc ResizeFile(ResizeFileRequest) returns (FileOperationReply);
+  rpc SyncFile(SyncFileRequest) returns (FileOperationReply);
+  rpc StatPath(StatPathRequest) returns (StatPathReply);
+  rpc ReadDir(ReadDirRequest) returns (ReadDirReply);
+  rpc Mkdir(MkdirRequest) returns (FileOperationReply);
+  rpc Remove(RemoveRequest) returns (FileOperationReply);
+  rpc Rename(RenameRequest) returns (FileOperationReply);
 }

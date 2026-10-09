@@ -207,3 +207,29 @@ transports. The two registries do not refer to each other. It serializes
 cross-resource mutations, prevents removal of an in-use transport, publishes
 the resulting service projection, and performs explicit route-then-transport
 cleanup when the supervisor stops an owner.
+
+## File capabilities
+
+Each WASM or gRPC runtime receives its own Host file session before Register.
+It owns opaque file handles, revokes new calls immediately, and closes handles
+during startup rollback, exit, stop or restart cleanup. Cleanup honors the
+caller's close deadline while draining outstanding disk operations. An old callback cannot access a newer session's handles.
+The adapters share the same unary protobuf operations and backend. Named paths
+are confined with `os.Root`; a single-file volume cannot follow a symbolic link
+into a sibling. A volume root itself must not be a symbolic link. Symlinks
+inside a directory volume are allowed only when their target stays inside it.
+
+The file session reads a consistent live snapshot of grants, host paths and
+RunAsUser for each new open or path operation. An open handle keeps its file and
+identity. Direct operations on distinct handles can run concurrently; operations
+on one handle are serialized. Cross-user Unix helpers serialize their pipe
+requests, and idle helpers are reclaimed when switching identities.
+
+A first Content access streams a copy into private temporary storage. The
+runtime's executable/static source root stays separate, so API writes cannot
+persist into an unpacked development package. The copy is session state, not a
+live view of subsequent source edits. Same-user named-volume access does not
+copy Content or launch a helper. Cross-user named-volume helpers also launch
+without copying Content.
+
+[File API details and integration checks](service-files.md).
