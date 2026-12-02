@@ -1,11 +1,11 @@
 package main
 
 import (
-	"fmt"
 	"strings"
 
 	"arupa/internal/auth"
 	"arupa/internal/conf"
+	"arupa/internal/errs"
 )
 
 func createOrUpdateUser(configPath, username, password string) error {
@@ -20,10 +20,10 @@ func createOrUpdateUser(configPath, username, password string) error {
 
 func validateUserInput(username, password string) error {
 	if strings.TrimSpace(username) == "" {
-		return fmt.Errorf("username cannot be empty")
+		return errs.New(errs.KindInvalid, "cli.invalid_user", "username cannot be empty")
 	}
 	if password == "" {
-		return fmt.Errorf("password cannot be empty")
+		return errs.New(errs.KindInvalid, "cli.invalid_user", "password cannot be empty")
 	}
 	return nil
 }

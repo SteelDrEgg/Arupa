@@ -10,13 +10,22 @@ import (
 	"net/http"
 	"time"
 
-	"arupa/internal/auth"
+	"arupa/internal/access"
 )
 
-type User = auth.User
-type AccessPolicy = auth.AccessPolicy
+type User = access.User
+type AccessPolicy = access.AccessPolicy
 
 const ContractVersion = 2
+
+// ServiceType is the runtime kind declared by a package's info.yaml.
+type ServiceType string
+
+const (
+	ServiceTypeStatic ServiceType = "static"
+	ServiceTypeWASM   ServiceType = "wasm"
+	ServiceTypeGRPC   ServiceType = "grpc"
+)
 
 type TransportType string
 
@@ -158,7 +167,7 @@ type ServiceRecord struct {
 	InstanceID string      `json:"instance_id"`
 	Name       string      `json:"name"`
 	Version    string      `json:"version"`
-	Type       string      `json:"type"` // static | wasm | grpc
+	Type       ServiceType `json:"type"` // static | wasm | grpc
 	Path       string      `json:"path"`
 	Transports []Transport `json:"transports,omitempty"`
 	Routes     []Route     `json:"routes,omitempty"`

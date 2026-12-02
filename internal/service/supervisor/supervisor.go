@@ -13,8 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"arupa/internal/auth"
-	"arupa/internal/conf"
+	"arupa/internal/errs"
 	"arupa/internal/service/binding"
 	"arupa/internal/service/catalog"
 	"arupa/internal/service/instance"
@@ -29,14 +28,20 @@ type Registry interface {
 
 // Loader is injectable so lifecycle tests do not require real subprocesses.
 type Loader interface {
-	LoadContext(context.Context, catalog.DiscoveredService, conf.Service, string, func() auth.AccessPolicy) (*runner.LoadResult, error)
+	LoadContext(context.Context, catalog.DiscoveredService, spec.LaunchConfig, string, func() spec.AccessPolicy) (*runner.LoadResult, error)
 }
 
 type Options struct {
-	ServiceDir             func() string
-	AllowUnpacked          func() bool
-	ServiceConfig          func(string) (conf.Service, string)
-	ServiceAccess          func(string) auth.AccessPolicy
+	ServiceDir    func() string
+	AllowUnpacked func() bool
+	// LaunchConfig returns the current effective launch configuration of a
+	// service and the extraction directory it would use. An error means the
+	// configured launch settings are invalid.
+	LaunchConfig func(name string) (spec.LaunchConfig, string, error)
+	// RestartPolicy returns the current effective restart policy of a service.
+	// An error means the configured policy is invalid.
+	RestartPolicy          func(name string) (spec.RestartPolicy, error)
+	ServiceAccess          func(string) spec.AccessPolicy
 	ConfiguredServiceNames func() []string
 	Catalog                *catalog.Catalog
 	Loader                 Loader
@@ -62,8 +67,9 @@ type Supervisor struct {
 
 	serviceDir             func() string
 	allowUnpacked          func() bool
-	serviceConfig          func(string) (conf.Service, string)
-	serviceAccess          func(string) auth.AccessPolicy
+	launchConfig           func(string) (spec.LaunchConfig, string, error)
+	restartPolicy          func(string) (spec.RestartPolicy, error)
+	serviceAccess          func(string) spec.AccessPolicy
 	configuredServiceNames func() []string
 
 	scanMu       sync.Mutex
@@ -99,10 +105,9 @@ type serviceEntry struct {
 	status        ServiceStatus
 }
 
-// ServiceEntry is a snapshot of a service known to the manager.
-type ServiceEntry struct {
+// Snapshot is a point-in-time view of a service known to the supervisor.
+type Snapshot struct {
 	catalog.DiscoveredService
-	Config      conf.Service
 	Status      ServiceStatus
 	RetryCount  int
 	NextRetryAt *time.Time
@@ -137,13 +142,17 @@ func New(opts Options) *Supervisor {
 	if allowUnpacked == nil {
 		allowUnpacked = func() bool { return false }
 	}
-	serviceConfig := opts.ServiceConfig
-	if serviceConfig == nil {
-		serviceConfig = func(string) (conf.Service, string) { return conf.Service{}, "" }
+	launchConfig := opts.LaunchConfig
+	if launchConfig == nil {
+		launchConfig = func(string) (spec.LaunchConfig, string, error) { return spec.LaunchConfig{}, "", nil }
+	}
+	restartPolicy := opts.RestartPolicy
+	if restartPolicy == nil {
+		restartPolicy = func(string) (spec.RestartPolicy, error) { return spec.RestartPolicy{Mode: spec.RestartNo}, nil }
 	}
 	serviceAccess := opts.ServiceAccess
 	if serviceAccess == nil {
-		serviceAccess = func(string) auth.AccessPolicy { return auth.AccessPolicy{} }
+		serviceAccess = func(string) spec.AccessPolicy { return spec.AccessPolicy{} }
 	}
 	configuredServiceNames := opts.ConfiguredServiceNames
 	if configuredServiceNames == nil {
@@ -195,7 +204,8 @@ func New(opts Options) *Supervisor {
 		log:                    log,
 		serviceDir:             serviceDir,
 		allowUnpacked:          allowUnpacked,
-		serviceConfig:          serviceConfig,
+		launchConfig:           launchConfig,
+		restartPolicy:          restartPolicy,
 		serviceAccess:          serviceAccess,
 		configuredServiceNames: configuredServiceNames,
 		services:               make(map[string]*serviceEntry),
@@ -257,7 +267,7 @@ func (r *Supervisor) Scan() error {
 	closed := r.closing
 	r.mu.RUnlock()
 	if closed {
-		return fmt.Errorf("service manager is closed")
+		return errClosed()
 	}
 	serviceDir := strings.TrimSpace(r.serviceDir())
 	discovered, err := r.catalog.Discover(serviceDir, r.allowUnpacked())
@@ -276,7 +286,7 @@ func (r *Supervisor) Scan() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closing {
-		return fmt.Errorf("service manager is closed")
+		return errClosed()
 	}
 	// Preserve entries and their operation locks across scans, including running
 	// sessions whose package has disappeared from the directory.
@@ -314,16 +324,16 @@ func (r *Supervisor) Scan() error {
 	return nil
 }
 
-func (r *Supervisor) Entries() []ServiceEntry {
+// Entries returns snapshots of the discovered services, sorted by name.
+func (r *Supervisor) Entries() []Snapshot {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	out := make([]ServiceEntry, 0, len(r.services))
+	out := make([]Snapshot, 0, len(r.services))
 	for _, entry := range r.services {
 		if !entry.discovered {
 			continue
 		}
-		cfg, _ := r.serviceConfig(entry.info.Name)
 		var nextRetryAt *time.Time
 		if !entry.nextRetryAt.IsZero() {
 			value := entry.nextRetryAt
@@ -334,10 +344,9 @@ func (r *Supervisor) Entries() []ServiceEntry {
 			value := *entry.lastExit
 			lastExit = &value
 		}
-		out = append(out, ServiceEntry{
+		out = append(out, Snapshot{
 			RetryCount: entry.retries, NextRetryAt: nextRetryAt, LastExit: lastExit, LastError: entry.lastError,
 			DiscoveredService: entry.info,
-			Config:            cfg,
 			Status:            entry.currentStatus(),
 		})
 	}
@@ -345,49 +354,26 @@ func (r *Supervisor) Entries() []ServiceEntry {
 	return out
 }
 
-func (r *Supervisor) Discovered() []catalog.DiscoveredService {
-	entries := r.Entries()
-	out := make([]catalog.DiscoveredService, 0, len(entries))
-	for _, entry := range entries {
-		out = append(out, entry.DiscoveredService)
-	}
-	return out
-}
-
-func (r *Supervisor) StartByName(name string) (*instance.Instance, error) {
-	return r.beginStart(strings.TrimSpace(name), nil)
-}
-
-func (r *Supervisor) beginStart(name string, scanned *catalog.DiscoveredService) (*instance.Instance, error) {
+// Start starts a previously scanned service.
+func (r *Supervisor) Start(name string) error {
+	name = strings.TrimSpace(name)
 	if name == "" {
-		return nil, fmt.Errorf("service name is required")
+		return errNameRequired()
 	}
 	r.mu.Lock()
 	if r.closing {
 		r.mu.Unlock()
-		return nil, fmt.Errorf("service manager is closed")
+		return errClosed()
 	}
 	entry := r.services[name]
-	if entry == nil && scanned != nil {
-		entry = &serviceEntry{info: *scanned, discovered: true, status: ServiceStatusDiscovered}
-		r.services[name] = entry
-	}
-	if entry == nil {
+	if entry == nil || !entry.discovered {
 		r.mu.Unlock()
-		return nil, fmt.Errorf("service %q not found in scan results", name)
-	}
-	if scanned == nil && !entry.discovered {
-		r.mu.Unlock()
-		return nil, fmt.Errorf("service %q is not available in scan results", name)
+		return errNotFound(name)
 	}
 	if !statusAllowsStart(entry.currentStatus()) || entry.loaded != nil {
 		status := entry.currentStatus()
 		r.mu.Unlock()
-		return nil, fmt.Errorf("service %q is %s (finish stopping retained resources before starting)", name, status)
-	}
-	if scanned != nil {
-		entry.info = *scanned
-		entry.discovered = true
+		return errBusy(name, status)
 	}
 	generation := r.newCycleLocked(entry)
 	r.workers.Add(1)
@@ -414,8 +400,6 @@ func (r *Supervisor) newCycleLocked(entry *serviceEntry) uint64 {
 	return entry.generation
 }
 
-func (r *Supervisor) Start(name string) error { _, err := r.StartByName(name); return err }
-
 func (r *Supervisor) Stop(name string) error {
 	return r.stopOrRestart(strings.TrimSpace(name), false)
 }
@@ -426,21 +410,17 @@ func (r *Supervisor) Restart(name string) error {
 
 func (r *Supervisor) stopOrRestart(name string, restart bool) error {
 	if name == "" {
-		return fmt.Errorf("service name is required")
+		return errNameRequired()
 	}
 	r.mu.Lock()
 	if r.closing {
 		r.mu.Unlock()
-		return fmt.Errorf("service manager is closed")
+		return errClosed()
 	}
 	entry := r.services[name]
-	if entry == nil {
+	if entry == nil || restart && !entry.discovered {
 		r.mu.Unlock()
-		return fmt.Errorf("service %q not found", name)
-	}
-	if restart && !entry.discovered {
-		r.mu.Unlock()
-		return fmt.Errorf("service %q is not available in scan results", name)
+		return errNotFound(name)
 	}
 	// Invalidate notifications and cancel startup/backoff BEFORE waiting for the
 	// operation lock. A manual stop wins over an in-flight automatic restart.
@@ -466,30 +446,30 @@ func (r *Supervisor) stopOrRestart(name string, restart bool) error {
 	r.mu.Lock()
 	if r.closing || entry.generation != token {
 		r.mu.Unlock()
-		return context.Canceled
+		return errCanceled(name)
 	}
 	generation := r.newCycleLocked(entry)
 	r.mu.Unlock()
-	_, err := r.attemptLocked(entry, generation)
-	return err
+	return r.attemptLocked(entry, generation)
 }
 
 // stopLocked owns opMu. Failed cleanup retains the instance for a later Stop.
 func (r *Supervisor) stopLocked(entry *serviceEntry, token uint64) error {
 	r.mu.RLock()
+	lp, name := entry.loaded, entry.info.Name
 	if entry.generation != token {
 		r.mu.RUnlock()
-		return context.Canceled
+		return errCanceled(name)
 	}
-	lp, name := entry.loaded, entry.info.Name
 	r.mu.RUnlock()
 	err := r.cleanupLoaded(name, lp)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err != nil {
-		entry.lastError = err.Error()
+		stopErr := errStopFailed(name, err)
+		entry.lastError = stopErr.Message
 		entry.status = ServiceStatusFailed
-		return fmt.Errorf("unload service %q: %w", name, err)
+		return stopErr
 	}
 	entry.loaded = nil
 	entry.loadedTempDir = ""
@@ -499,62 +479,62 @@ func (r *Supervisor) stopLocked(entry *serviceEntry, token uint64) error {
 	return nil
 }
 
+// StartConfigured starts every discovered service whose restart policy
+// enables auto-start. Individual failures are logged by the start attempt and
+// do not stop the others.
 func (r *Supervisor) StartConfigured() error {
 	r.mu.RLock()
 	closed := r.closing
 	r.mu.RUnlock()
 	if closed {
-		return fmt.Errorf("service manager is closed")
+		return errClosed()
 	}
 	var wg sync.WaitGroup
 	for _, entry := range r.Entries() {
-		if !entry.Config.AutoStart() {
+		if policy, err := r.restartPolicy(entry.Name); err != nil || !policy.AutoStart() {
 			r.log.Info("service auto-start disabled by config", "name", entry.Name)
 			continue
 		}
 		if !statusAllowsStart(entry.Status) {
 			continue
 		}
-		wg.Go(func() {
-			if _, err := r.StartByName(entry.Name); err != nil {
-				// StartByName records the load failure with its package path. Continue
-				// starting the kernel even when an individual service is unavailable.
-			}
-		})
+		wg.Go(func() { _ = r.Start(entry.Name) })
 	}
 	wg.Wait()
 	return nil
 }
 
-func (r *Supervisor) Load(path string) (*instance.Instance, error) {
-	scanned, err := catalog.ReadInfo(path)
-	if err != nil {
-		return nil, err
-	}
-	return r.beginStart(scanned.Name, &scanned)
-}
-
 // attemptLocked owns opMu for the entire load and publication transaction.
-func (r *Supervisor) attemptLocked(entry *serviceEntry, generation uint64) (*instance.Instance, error) {
+func (r *Supervisor) attemptLocked(entry *serviceEntry, generation uint64) error {
 	r.mu.Lock()
+	name := entry.info.Name
 	if r.closing || !entry.wanted || entry.generation != generation || entry.cycle.Err() != nil {
 		r.mu.Unlock()
-		return nil, context.Canceled
+		return errCanceled(name)
 	}
 	info, cycle := entry.info, entry.cycle
-	cfg, tempDir := r.serviceConfig(info.Name)
-	if _, err := conf.ParseRestartPolicy(cfg.Restart); err != nil {
+	if _, err := r.restartPolicy(name); err != nil {
 		entry.wanted = false
 		entry.status = ServiceStatusFailed
 		entry.lastError = err.Error()
 		r.mu.Unlock()
-		return nil, err
+		return errs.Wrap(errs.KindFailed, spec.CodeStartFailed, err,
+			fmt.Sprintf("service %q has an invalid restart policy", name))
+	}
+	cfg, tempDir, err := r.launchConfig(name)
+	if err != nil {
+		entry.wanted = false
+		entry.status = ServiceStatusFailed
+		entry.lastError = err.Error()
+		r.mu.Unlock()
+		return errs.Wrap(errs.KindFailed, spec.CodeStartFailed, err,
+			fmt.Sprintf("service %q has an invalid launch configuration", name))
 	}
 	entry.status = ServiceStatusStarting
 	entry.nextRetryAt = time.Time{}
 	r.mu.Unlock()
 	ctx, cancel := context.WithTimeout(cycle, r.startTimeout)
-	result, err := r.loader.LoadContext(ctx, info, cfg, tempDir, func() auth.AccessPolicy { return r.serviceAccess(info.Name) })
+	result, err := r.loader.LoadContext(ctx, info, cfg, tempDir, func() spec.AccessPolicy { return r.serviceAccess(name) })
 	if err == nil {
 		err = ctx.Err()
 	}
@@ -564,7 +544,7 @@ func (r *Supervisor) attemptLocked(entry *serviceEntry, generation uint64) (*ins
 		lp = result.Loaded
 	}
 	if err == nil && lp == nil {
-		err = fmt.Errorf("service loader returned no instance")
+		err = errs.New(errs.KindFailed, spec.CodeStartFailed, "service loader returned no instance")
 	}
 	r.mu.Lock()
 	valid := !r.closing && entry.wanted && entry.generation == generation && cycle.Err() == nil
@@ -581,7 +561,7 @@ func (r *Supervisor) attemptLocked(entry *serviceEntry, generation uint64) (*ins
 		// and then have this completed start publish it again.
 		if r.registry != nil {
 			if r.bindings != nil {
-				r.bindings.Publish(info.Name, r.registry.Add)
+				r.bindings.Publish(name, r.registry.Add)
 			} else {
 				r.registry.Add(lp.SnapshotRecord())
 			}
@@ -592,35 +572,38 @@ func (r *Supervisor) attemptLocked(entry *serviceEntry, generation uint64) (*ins
 		}
 		r.mu.Unlock()
 		r.logLoadResult(result, lp.Degraded())
-		return lp, nil
+		return nil
 	}
 	r.mu.Unlock()
 	if err == nil {
 		err = context.Canceled
 	}
+	err = classifyStart(name, err)
 	// Even a loader error can retain a partially rolled-back backend. Finish
 	// cleanup before scheduling anything; preserve the handle if it still fails.
-	cleanupErr := r.cleanupLoaded(info.Name, lp)
+	cleanupErr := r.cleanupLoaded(name, lp)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if cleanupErr != nil {
+		retained := errs.Wrap(errs.KindFailed, spec.CodeStopFailed, errors.Join(err, cleanupErr),
+			fmt.Sprintf("%s; cleanup of service %q also failed", publicMessage(err), name))
 		entry.loaded = lp
-		entry.lastError = errors.Join(err, cleanupErr).Error()
+		entry.lastError = retained.Message
 		entry.status = ServiceStatusFailed
 		entry.wanted = false
-		return nil, errors.Join(err, cleanupErr)
+		return retained
 	}
 	if entry.generation == generation {
 		entry.loaded = nil
 		entry.loadedTempDir = ""
-		entry.lastError = err.Error()
+		entry.lastError = publicMessage(err)
 		entry.status = ServiceStatusFailed
 		if valid {
 			r.scheduleRetryLocked(entry, generation, true)
 		}
 	}
-	r.log.Error("failed to load service", "name", info.Name, "path", info.PackagePath, "err", err)
-	return nil, err
+	r.log.Error("failed to load service", "name", name, "path", info.PackagePath, "err", err)
+	return err
 }
 
 // watchExit waits on backend termination or cancellation; it never polls.
@@ -654,7 +637,7 @@ func (r *Supervisor) watchExit(entry *serviceEntry, generation uint64, cycle con
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if cleanupErr != nil {
-		entry.lastError = cleanupErr.Error()
+		entry.lastError = errStopFailed(name, cleanupErr).Message
 		entry.status = ServiceStatusFailed
 		entry.wanted = false
 		return
@@ -682,8 +665,7 @@ func (r *Supervisor) scheduleRetryLocked(entry *serviceEntry, generation uint64,
 		entry.wanted = false
 		return
 	}
-	cfg, _ := r.serviceConfig(entry.info.Name)
-	policy, err := conf.ParseRestartPolicy(cfg.Restart)
+	policy, err := r.restartPolicy(entry.info.Name)
 	if err != nil || !policy.AllowsRetry(failed, entry.retries) {
 		entry.wanted = false
 		return
@@ -709,8 +691,7 @@ func (r *Supervisor) scheduleRetryLocked(entry *serviceEntry, generation uint64,
 			r.mu.Unlock()
 			return
 		}
-		cfg, _ := r.serviceConfig(entry.info.Name)
-		policy, err := conf.ParseRestartPolicy(cfg.Restart)
+		policy, err := r.restartPolicy(entry.info.Name)
 		if err != nil || !policy.AllowsRetry(failed, entry.retries) {
 			entry.wanted = false
 			entry.nextRetryAt = time.Time{}
@@ -725,7 +706,7 @@ func (r *Supervisor) scheduleRetryLocked(entry *serviceEntry, generation uint64,
 		entry.generation++
 		next := entry.generation
 		r.mu.Unlock()
-		_, _ = r.attemptLocked(entry, next)
+		_ = r.attemptLocked(entry, next)
 	}()
 }
 
@@ -738,7 +719,7 @@ func (r *Supervisor) logLoadResult(result *runner.LoadResult, degraded bool) {
 		"transports", len(rec.Transports),
 		"routes", len(rec.Routes),
 	}
-	if rec.Type == "grpc" && result.RunAsUser != "" {
+	if rec.Type == spec.ServiceTypeGRPC && result.RunAsUser != "" {
 		logArgs = append(logArgs, "run_as_user", result.RunAsUser)
 	}
 	if degraded {

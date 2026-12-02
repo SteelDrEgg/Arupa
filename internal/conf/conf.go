@@ -1,20 +1,16 @@
 package conf
 
 import (
-	"bytes"
 	"errors"
-	"fmt"
-	"log/slog"
 	"os"
 	"sort"
 	"strings"
 	"sync"
-
-	"arupa/internal/netx"
-
-	"github.com/BurntSushi/toml"
-	"github.com/google/renameio"
+	"time"
 )
+
+// defaultSessionTTL applies when SessionTTL is unset.
+const defaultSessionTTL = 24 * time.Hour
 
 var defaults = Config{
 	Listen: ":8080",
@@ -50,26 +46,24 @@ func LoadConfig(path string) error {
 		}
 	}()
 
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+	_, err := os.Stat(path)
+	switch {
+	case err == nil:
+	case errors.Is(err, os.ErrNotExist):
 		file, createErr := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if createErr != nil {
-			if !errors.Is(createErr, os.ErrExist) {
-				return fmt.Errorf("create config file: %w", createErr)
+		if createErr == nil {
+			if closeErr := file.Close(); closeErr != nil {
+				return ioError("failed to create configuration file", closeErr)
 			}
-			if err := reloadLocked(); err != nil {
-				return err
-			}
+			publishLocked(Config{})
 			loaded = true
 			return nil
 		}
-		if closeErr := file.Close(); closeErr != nil {
-			return fmt.Errorf("close config file: %w", closeErr)
+		if !errors.Is(createErr, os.ErrExist) {
+			return ioError("failed to create configuration file", createErr)
 		}
-		publishLocked(Config{})
-		loaded = true
-		return nil
-	} else if err != nil {
-		return fmt.Errorf("stat config file %s: %w", path, err)
+	default:
+		return ioError("failed to read configuration file", err)
 	}
 
 	if err := reloadLocked(); err != nil {
@@ -92,7 +86,7 @@ func reloadLocked() error {
 	if err != nil {
 		return err
 	}
-	next, err := decodeConfig(source)
+	next, err := decodeConfig(configState.path, source)
 	if err != nil {
 		return err
 	}
@@ -126,155 +120,6 @@ func indexGroupsByUser(groups map[string][]string) map[string][]string {
 		sort.Strings(index[username])
 	}
 	return index
-}
-
-func readConfigLocked() ([]byte, error) {
-	if strings.TrimSpace(configState.path) == "" {
-		return nil, fmt.Errorf("config path is not set")
-	}
-	source, err := os.ReadFile(configState.path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("config file does not exist: %s: %w", configState.path, err)
-	} else if err != nil {
-		return nil, fmt.Errorf("read config file %s: %w", configState.path, err)
-	}
-	return source, nil
-}
-
-func decodeConfig(source []byte) (Config, error) {
-	var next Config
-	metadata, err := toml.NewDecoder(bytes.NewReader(source)).Decode(&next)
-	if err != nil {
-		return Config{}, fmt.Errorf("decode config file: %w", err)
-	}
-	if err := validateTOMLKeys(metadata.Keys()); err != nil {
-		return Config{}, err
-	}
-	if undecoded := metadata.Undecoded(); len(undecoded) > 0 {
-		return Config{}, fmt.Errorf("unknown config field %q", undecoded[0].String())
-	}
-	if err := validateConfig(next); err != nil {
-		return Config{}, err
-	}
-	return next, nil
-}
-
-func persistLocked(source []byte) error {
-	// TODO: define cross-process coordination before a standalone CLI writes
-	// the same config file concurrently with the kernel.
-	// Windows can't use renameio
-	if err := renameio.WriteFile(configState.path, source, 0o600); err != nil {
-		return fmt.Errorf("replace config file: %w", err)
-	}
-	return nil
-}
-
-func validateConfig(cfg Config) error {
-	if err := validateRouteAllow(cfg.Route.Allow); err != nil {
-		return err
-	}
-	if err := validateLog(resolveLog(cfg.Log)); err != nil {
-		return err
-	}
-	if err := validateVolumes(cfg); err != nil {
-		return err
-	}
-	return validateServiceChecksums(cfg.ServiceSystem.Services)
-}
-
-func validateRouteAllow(allow map[string][]string) error {
-	for pattern := range allow {
-		if _, err := netx.ParseMethodPathPattern(pattern); err != nil {
-			return fmt.Errorf("invalid Route.Allow pattern: %w", err)
-		}
-	}
-	return nil
-}
-
-func validateLog(logCfg LogConfig) error {
-	switch strings.ToLower(strings.TrimSpace(logCfg.Format)) {
-	case "json", "text":
-	default:
-		return fmt.Errorf("invalid Log.Format %q: must be json or text", logCfg.Format)
-	}
-
-	var level slog.Level
-	if err := level.UnmarshalText([]byte(strings.TrimSpace(logCfg.Level))); err != nil {
-		return fmt.Errorf("invalid Log.Level %q: %w", logCfg.Level, err)
-	}
-	return nil
-}
-
-func validateServiceChecksums(services map[string]Service) error {
-	for name, service := range services {
-		if _, err := ParseRestartPolicy(service.Restart); err != nil {
-			return fmt.Errorf("invalid Services.%s.Restart: %w", name, err)
-		}
-		if _, _, err := service.SHA256Checksum(); err != nil {
-			return fmt.Errorf("invalid Services.%s.Checksum: %w", name, err)
-		}
-	}
-	return nil
-}
-
-func validateTOMLKeys(keys []toml.Key) error {
-	for _, key := range keys {
-		if !validTOMLKey(key) {
-			return fmt.Errorf("unknown or incorrectly cased config field %q", key.String())
-		}
-	}
-	return nil
-}
-
-func validTOMLKey(key toml.Key) bool {
-	if len(key) == 0 {
-		return true
-	}
-	switch ConfigField(key[0]) {
-	case ConfigFieldListen, ConfigFieldTLS, ConfigFieldServiceDir, ConfigFieldServiceTempDir, ConfigFieldAllowUnpacked:
-		return len(key) == 1
-	case ConfigFieldLog:
-		if len(key) == 1 {
-			return true
-		}
-		return len(key) == 2 && (LogField(key[1]) == LogFieldFormat || LogField(key[1]) == LogFieldLevel)
-	case ConfigFieldAPI:
-		if len(key) == 1 {
-			return true
-		}
-		if len(key) != 2 {
-			return false
-		}
-		switch APICapability(key[1]) {
-		case APICapabilityUser, APICapabilityGroup, APICapabilityPages,
-			APICapabilityAccess, APICapabilityService, APICapabilityLog,
-			APICapabilityNetwork:
-			return true
-		default:
-			return false
-		}
-	case ConfigFieldUsers, ConfigFieldGroups, ConfigFieldPages, ConfigFieldVolumes:
-		return len(key) == 1 || len(key) == 2
-	case ConfigFieldRoute:
-		if len(key) == 1 {
-			return true
-		}
-		return key[1] == string(RouteFieldAllow) && (len(key) == 2 || len(key) == 3)
-	case ConfigFieldServices:
-		if len(key) <= 2 {
-			return true
-		}
-		switch ServiceField(key[2]) {
-		case ServiceFieldRestart, ServiceFieldRunAsUser, ServiceFieldChecksum, ServiceFieldAllow, ServiceFieldVolumes:
-			return len(key) == 3
-		case ServiceFieldParams:
-			return len(key) == 3 || len(key) == 4
-		default:
-			return false
-		}
-	default:
-		return false
-	}
 }
 
 // APIEnabled reports whether a management capability is currently exposed.
@@ -312,6 +157,19 @@ func GetListen() string {
 	return defaults.Listen
 }
 
+// GetSessionTTL returns the lifetime of a new login session. Zero means the
+// session never expires; an unset value selects the 24 hour default.
+func GetSessionTTL() time.Duration {
+	configState.mu.RLock()
+	raw := configState.current.SessionTTL
+	configState.mu.RUnlock()
+	ttl, err := parseSessionTTL(raw)
+	if err != nil {
+		return defaultSessionTTL
+	}
+	return ttl
+}
+
 // GetTLS reports whether the kernel should create its listener with TLS.
 func GetTLS() bool {
 	configState.mu.RLock()
@@ -334,13 +192,6 @@ func resolveLog(current LogConfig) LogConfig {
 		current.Level = defaults.Log.Level
 	}
 	return current
-}
-
-// GetUsers returns a copy of the configured users.
-func GetUsers() map[string]string {
-	configState.mu.RLock()
-	defer configState.mu.RUnlock()
-	return cloneStrings(configState.current.Auth.Users)
 }
 
 // GetUserPasswordHash returns the stored password hash without cloning all
@@ -490,36 +341,6 @@ func GetServiceNames() []string {
 		out = append(out, name)
 	}
 	sort.Strings(out)
-	return out
-}
-
-func cloneConfig(cfg Config) Config {
-	out := Config{
-		Listen: cfg.Listen,
-		TLS:    cfg.TLS,
-		Log:    cfg.Log,
-		API:    cfg.API,
-		Auth: Auth{
-			Users:  cloneStrings(cfg.Auth.Users),
-			Groups: cloneStringSlices(cfg.Auth.Groups),
-		},
-		Route: RouteConfig{
-			Allow: cloneStringSlices(cfg.Route.Allow),
-		},
-		ServiceSystem: ServiceSystem{
-			ServiceDir:     cfg.ServiceSystem.ServiceDir,
-			ServiceTempDir: cfg.ServiceSystem.ServiceTempDir,
-			AllowUnpacked:  cfg.ServiceSystem.AllowUnpacked,
-		},
-		Pages:   cloneStrings(cfg.Pages),
-		Volumes: cloneStrings(cfg.Volumes),
-	}
-	if cfg.ServiceSystem.Services != nil {
-		out.ServiceSystem.Services = make(map[string]Service, len(cfg.ServiceSystem.Services))
-		for name, service := range cfg.ServiceSystem.Services {
-			out.ServiceSystem.Services[name] = cloneService(service)
-		}
-	}
 	return out
 }
 

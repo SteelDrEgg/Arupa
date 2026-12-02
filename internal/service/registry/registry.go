@@ -13,12 +13,14 @@ import (
 // read-only "sys" KV namespace.
 const registryKVPrefix = "service/"
 
-// Registry tracks loaded services and mirrors them into the sys KV namespace.
+// SystemStore is the host-only write side of the KV store used to publish
+// records into the read-only sys namespace.
 type SystemStore interface {
 	SystemSet(ns, key string, value []byte)
 	SystemDelete(ns, key string)
 }
 
+// Registry tracks loaded services and mirrors them into the sys KV namespace.
 type Registry struct {
 	kv SystemStore
 

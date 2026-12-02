@@ -42,15 +42,6 @@ func (self *Socket) AddNamespace(name string) {
 	self.namespaces[name] = namespace
 }
 
-// HasNamespace reports whether the named namespace has been added.
-func (self *Socket) HasNamespace(name string) bool {
-	self.mu.RLock()
-	defer self.mu.RUnlock()
-
-	_, ok := self.namespaces[name]
-	return ok
-}
-
 // GetNamespace returns the desired namespace
 func (self *Socket) GetNamespace(name string) Namespace {
 	self.mu.RLock()
@@ -68,7 +59,6 @@ func (self *Socket) Handler() http.Handler {
 type Namespace struct {
 	namespace socket.Namespace
 	events    map[string]func(client *socket.Socket, data ...any)
-	//middileWare []func(client *socket.Socket, next func())
 }
 
 // Raw returns the underlying Socket.IO namespace for advanced use such as the
@@ -152,23 +142,4 @@ func GetGlobalServer() *Socket {
 		globalServer.Initialize()
 	})
 	return globalServer
-}
-
-// SetupGlobalServer initializes the global Socket.IO server with all required namespaces
-// This should be called once during application startup
-func SetupGlobalServer() *Socket {
-	server := GetGlobalServer()
-
-	// Add SSH namespace
-	server.AddNamespace("/ssh")
-
-	// Add Dashboard namespace
-	server.AddNamespace("/dashboard")
-
-	return server
-}
-
-// GetHandler returns the HTTP handler for the global Socket.IO server
-func GetHandler() http.Handler {
-	return GetGlobalServer().Handler()
 }

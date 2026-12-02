@@ -6,17 +6,15 @@
 package binding
 
 import (
-	"errors"
-	"fmt"
+	"maps"
 	"strings"
 	"sync"
 
+	"arupa/internal/errs"
 	"arupa/internal/service/route"
 	"arupa/internal/service/spec"
 	"arupa/internal/service/transport"
 )
-
-var ErrTransportInUse = errors.New("transport is still referenced by a route")
 
 type ownerSession struct {
 	owner     spec.BindingOwner
@@ -47,18 +45,18 @@ func NewController(transports *transport.Registry, routes *route.Registry, publi
 func (c *Controller) Attach(owner string, state spec.BindingOwner, root string, inherited map[string]string) error {
 	owner = strings.TrimSpace(owner)
 	if owner == "" {
-		return fmt.Errorf("service owner is required")
+		return errs.New(errs.KindInvalid, spec.CodeNameRequired, "service owner is required")
 	}
 	if state == nil {
-		return fmt.Errorf("service owner state is required")
+		return errs.New(errs.KindInvalid, spec.CodeNameRequired, "service owner state is required")
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, exists := c.sessions[owner]; exists {
-		return fmt.Errorf("service %q already has an active binding session", owner)
+		return errs.Newf(errs.KindConflict, spec.CodeBusy, "service %q already has an active binding session", owner)
 	}
 	c.sessions[owner] = ownerSession{
-		owner: state, root: root, inherited: transport.CloneStrings(inherited),
+		owner: state, root: root, inherited: maps.Clone(inherited),
 	}
 	return nil
 }
@@ -92,7 +90,7 @@ func (c *Controller) registerTransport(owner string, declaration spec.Transport,
 	defer c.mu.Unlock()
 	session, ok := c.sessions[owner]
 	if !ok || scope != nil && (scope.state == nil || scope.state != session.owner) {
-		return fmt.Errorf("service %q has no active session", owner)
+		return errNoSession(owner)
 	}
 	if err := c.transports.Register(owner, declaration, transport.Session{
 		Endpoint: session.owner, Root: session.root, Inherited: session.inherited,
@@ -113,10 +111,11 @@ func (c *Controller) unregisterTransport(owner string, id string, scope *Scope) 
 	defer c.mu.Unlock()
 	session, ok := c.sessions[owner]
 	if !ok || scope != nil && (scope.state == nil || scope.state != session.owner) {
-		return fmt.Errorf("service %q has no active session", owner)
+		return errNoSession(owner)
 	}
 	if c.routes.UsesTransport(owner, strings.TrimSpace(id)) {
-		return fmt.Errorf("%w: %q", ErrTransportInUse, strings.TrimSpace(id))
+		return errs.Newf(errs.KindConflict, spec.CodeTransportInUse,
+			"transport is still referenced by a route: %q", strings.TrimSpace(id))
 	}
 	if err := c.transports.Unregister(owner, id); err != nil {
 		return err
@@ -137,7 +136,7 @@ func (c *Controller) registerRoutes(owner string, declarations []spec.Route, sco
 	if !ok || scope != nil && (scope.state == nil || scope.state != session.owner) {
 		return spec.RegistrationResult{
 			Degraded: true,
-			Error:    fmt.Sprintf("service %q has no active session", owner),
+			Error:    errNoSession(owner).Error(),
 		}
 	}
 	result := spec.RegistrationResult{}
@@ -168,7 +167,7 @@ func (c *Controller) unregisterRoutes(owner string, ids []string, scope *Scope) 
 	defer c.mu.Unlock()
 	session, ok := c.sessions[owner]
 	if !ok || scope != nil && (scope.state == nil || scope.state != session.owner) {
-		return spec.RegistrationResult{Error: fmt.Sprintf("service %q has no active session", owner)}
+		return spec.RegistrationResult{Error: errNoSession(owner).Error()}
 	}
 	result := spec.RegistrationResult{}
 	for _, id := range ids {
@@ -207,13 +206,13 @@ func (s *Scope) Bind(state spec.BindingOwner) {
 }
 func (s *Scope) RegisterTransport(owner string, declaration spec.Transport) error {
 	if owner != s.owner {
-		return fmt.Errorf("invalid binding owner")
+		return errInvalidOwner()
 	}
 	return s.controller.registerTransport(owner, declaration, s)
 }
 func (s *Scope) UnregisterTransport(owner, id string) error {
 	if owner != s.owner {
-		return fmt.Errorf("invalid binding owner")
+		return errInvalidOwner()
 	}
 	return s.controller.unregisterTransport(owner, id, s)
 }
@@ -228,4 +227,12 @@ func (s *Scope) UnregisterRoutes(owner string, ids []string) spec.RegistrationRe
 		return spec.RegistrationResult{Error: "invalid binding owner"}
 	}
 	return s.controller.unregisterRoutes(owner, ids, s)
+}
+
+func errNoSession(owner string) *errs.Error {
+	return errs.Newf(errs.KindNotFound, spec.CodeNotFound, "service %q has no active session", owner)
+}
+
+func errInvalidOwner() *errs.Error {
+	return errs.New(errs.KindForbidden, spec.CodeInvalidOwner, "invalid binding owner")
 }

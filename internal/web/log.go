@@ -2,10 +2,9 @@ package web
 
 import (
 	"net/http"
-	"strings"
 
+	"arupa/internal/admin"
 	"arupa/internal/conf"
-	"arupa/internal/netx"
 )
 
 type logLevelRequest struct {
@@ -16,66 +15,36 @@ type logFormatRequest struct {
 	Format string `json:"format"`
 }
 
-func startLogConfig(mux *http.ServeMux, applied conf.LogConfig) {
+func startLogConfig(mux *http.ServeMux, a *admin.Admin) {
 	mux.HandleFunc("GET /api/log/level", management(conf.APICapabilityLog, func(w http.ResponseWriter, _ *http.Request) {
-		writeLogLevel(w, applied.Level, "Log level fetched")
+		writeSetting(w, "Log level fetched", "level", a.LogLevel())
 	}))
 	mux.HandleFunc("PATCH /api/log/level", management(conf.APICapabilityLog, func(w http.ResponseWriter, r *http.Request) {
 		var request logLevelRequest
 		if !decodeRequest(w, r, &request) {
 			return
 		}
-		request.Level = strings.TrimSpace(request.Level)
-		if request.Level == "" {
-			_ = netx.WriteBadRequest(w, "level is required")
+		setting, err := a.SetLogLevel(request.Level)
+		if err != nil {
+			fail(w, err)
 			return
 		}
-		if err := conf.Update(conf.Set(
-			conf.JoinPath(string(conf.ConfigFieldLog), string(conf.LogFieldLevel)),
-			request.Level,
-		)); err != nil {
-			_ = netx.WriteInternalServerError(w, "Failed to update log level", err)
-			return
-		}
-		writeLogLevel(w, applied.Level, "Log level updated")
+		writeSetting(w, "Log level updated", "level", setting)
 	}))
 
 	mux.HandleFunc("GET /api/log/format", management(conf.APICapabilityLog, func(w http.ResponseWriter, _ *http.Request) {
-		writeLogFormat(w, applied.Format, "Log format fetched")
+		writeSetting(w, "Log format fetched", "format", a.LogFormat())
 	}))
 	mux.HandleFunc("PATCH /api/log/format", management(conf.APICapabilityLog, func(w http.ResponseWriter, r *http.Request) {
 		var request logFormatRequest
 		if !decodeRequest(w, r, &request) {
 			return
 		}
-		request.Format = strings.TrimSpace(request.Format)
-		if request.Format == "" {
-			_ = netx.WriteBadRequest(w, "format is required")
+		setting, err := a.SetLogFormat(request.Format)
+		if err != nil {
+			fail(w, err)
 			return
 		}
-		if err := conf.Update(conf.Set(
-			conf.JoinPath(string(conf.ConfigFieldLog), string(conf.LogFieldFormat)),
-			request.Format,
-		)); err != nil {
-			_ = netx.WriteInternalServerError(w, "Failed to update log format", err)
-			return
-		}
-		writeLogFormat(w, applied.Format, "Log format updated")
+		writeSetting(w, "Log format updated", "format", setting)
 	}))
-}
-
-func writeLogLevel(w http.ResponseWriter, applied, message string) {
-	current := conf.GetLog().Level
-	_ = netx.WriteSuccess(w, message, map[string]any{
-		"level":            current,
-		"requires_restart": !strings.EqualFold(strings.TrimSpace(current), strings.TrimSpace(applied)),
-	})
-}
-
-func writeLogFormat(w http.ResponseWriter, applied, message string) {
-	current := conf.GetLog().Format
-	_ = netx.WriteSuccess(w, message, map[string]any{
-		"format":           current,
-		"requires_restart": !strings.EqualFold(strings.TrimSpace(current), strings.TrimSpace(applied)),
-	})
 }

@@ -5,13 +5,14 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"os"
-	"strings"
+	"sort"
 
 	"arupa/internal/conf"
 	"arupa/internal/netx"
 	"arupa/internal/service/binding"
 	"arupa/internal/service/catalog"
+	"arupa/internal/service/host"
+	serviceregistry "arupa/internal/service/registry"
 	"arupa/internal/service/route"
 	"arupa/internal/service/runner"
 	"arupa/internal/service/socketio"
@@ -29,7 +30,8 @@ type Options struct {
 	Socket *netx.Socket
 	// Logger is used for host and service logs. Optional.
 	Logger *slog.Logger
-	// ReservedHTTP lists kernel-owned paths that services may not claim.
+	// ReservedHTTP lists kernel-owned paths that services may not claim. A path
+	// ending in "/" reserves its whole subtree.
 	ReservedHTTP []string
 }
 
@@ -37,23 +39,21 @@ type Options struct {
 //
 // The heavy pieces live behind narrower collaborators: catalog scanning,
 // backend loading, lifecycle state, and HTTP/static/socket registration. Keep
-// this type boring; it is the object other packages depend on.
+// this type boring; it is the object other packages depend on. All methods
+// return classified *errs.Error values; see README.md for the codes.
 type Manager struct {
-	kv       *KV
-	registry *Registry
+	registry *serviceregistry.Registry
 	routes   *route.Registry
-	bindings *binding.Controller
-
-	runtime *supervisor.Supervisor
+	runtime  *supervisor.Supervisor
 }
 
 // NewManager builds a service manager and registers its HTTP dispatcher.
 func NewManager(opts Options) (*Manager, error) {
 	if opts.Mux == nil {
-		return nil, fmt.Errorf("Mux is required")
+		return nil, fmt.Errorf("mux is required")
 	}
 	if opts.Socket == nil {
-		return nil, fmt.Errorf("Socket is required")
+		return nil, fmt.Errorf("socket is required")
 	}
 	logger := opts.Logger
 	if logger == nil {
@@ -61,11 +61,16 @@ func NewManager(opts Options) (*Manager, error) {
 	}
 	managerLog := logger.With("component", "kernel", "from", "service_manager")
 
-	kv := NewKV()
-	registry := NewRegistry(kv)
+	store := host.NewStore()
+	registry := serviceregistry.New(store)
 	socketBridge := socketio.New(opts.Socket, logger)
 	transports := transport.NewRegistry()
-	routes := route.NewRegistry(transports, socketBridge, logger)
+	routes := route.NewRegistry(route.Options{
+		Transports: transports,
+		Socket:     socketBridge,
+		Logger:     logger,
+		ErrorPage:  conf.GetPagePath,
+	})
 	if err := routes.Reserve("kernel", opts.ReservedHTTP...); err != nil {
 		return nil, err
 	}
@@ -75,9 +80,14 @@ func NewManager(opts Options) (*Manager, error) {
 			registry.Add(record)
 		}
 	})
-	api := NewHostAPI(kv, socketBridge, logger)
+	api := host.NewAPI(store, socketBridge, logger)
 	api.SetResourceRegistrar(bindings)
-	loader, err := runner.New(runner.Options{API: api, Bindings: bindings, AllowUnpacked: conf.GetAllowUnpacked})
+	loader, err := runner.New(runner.Options{
+		API:           api,
+		Bindings:      bindings,
+		AllowUnpacked: conf.GetAllowUnpacked,
+		FileAccess:    conf.GetFileAccess,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -87,21 +97,19 @@ func NewManager(opts Options) (*Manager, error) {
 			dir, _ := conf.GetServicePaths()
 			return dir
 		},
-		ServiceConfig:          currentServiceOperationConfig,
 		AllowUnpacked:          conf.GetAllowUnpacked,
+		LaunchConfig:           launchConfig,
+		RestartPolicy:          restartPolicy,
 		ServiceAccess:          currentServiceAccess,
 		ConfiguredServiceNames: configuredServiceNames,
-		Catalog:                catalog.New(kv, managerLog),
-		Loader:                 loader, Bindings: bindings, Registry: registry, Logger: managerLog,
+		Catalog:                catalog.New(store, managerLog),
+		Loader:                 loader,
+		Bindings:               bindings,
+		Registry:               registry,
+		Logger:                 managerLog,
 	})
 
-	m := &Manager{
-		kv:       kv,
-		registry: registry,
-		routes:   routes,
-		bindings: bindings,
-		runtime:  runtime,
-	}
+	m := &Manager{registry: registry, routes: routes, runtime: runtime}
 	api.SetMessageDispatcher(m)
 	api.SetParamsStore(m)
 
@@ -112,91 +120,43 @@ func NewManager(opts Options) (*Manager, error) {
 	return m, nil
 }
 
-// KV exposes the shared key-value store (e.g. for host-side seeding).
-func (m *Manager) KV() *KV { return m.kv }
-
-// Registry exposes the service registry.
-func (m *Manager) Registry() *Registry { return m.registry }
-
 // DispatchServiceMessage delivers a host-authenticated service message to the
 // target service named in msg.Target.
-func (m *Manager) DispatchServiceMessage(ctx context.Context, msg ServiceMessage) (string, error) {
+func (m *Manager) DispatchServiceMessage(ctx context.Context, msg spec.ServiceMessage) (string, error) {
 	return m.runtime.DispatchServiceMessage(ctx, msg)
 }
 
-// PatchServiceParams persists a caller-scoped Params patch and refreshes runtime
-// config snapshots used by future starts.
-func (m *Manager) PatchServiceParams(name string, patch ParamsPatch) error {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return fmt.Errorf("service name is required")
-	}
-	if name == defaultServiceName {
-		return fmt.Errorf("default service params cannot be patched by a service")
-	}
-	operations := make([]conf.Operation, 0, len(patch.Set)+len(patch.Delete))
-	for _, key := range patch.Delete {
-		operations = append(operations, conf.Remove(conf.JoinPath(
-			string(conf.ConfigFieldServices), name, string(conf.ServiceFieldParams), key,
-		)))
-	}
-	for key, value := range patch.Set {
-		operations = append(operations, conf.Set(conf.JoinPath(
-			string(conf.ConfigFieldServices), name, string(conf.ServiceFieldParams), key,
-		), value))
-	}
-	return conf.Update(operations...)
-}
-
-// GetServiceParams returns the current effective, environment-resolved Params
-// for a registered service. The caller identity is established at the protocol
-// boundary and is never provided by the service request itself.
-func (m *Manager) GetServiceParams(name string) (map[string]string, error) {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return nil, fmt.Errorf("service name is required")
-	}
-	params, err := currentServiceConfig(name).ResolveParams(os.LookupEnv)
-	if err != nil {
-		return nil, err
-	}
-	return params, nil
-}
-
-// LoadConfigured scans the configured service directory and starts services whose
-// effective config enables auto-start.
+// LoadConfigured scans the configured service directory and starts services
+// whose effective Restart policy enables auto-start.
 func (m *Manager) LoadConfigured() error {
 	return m.runtime.LoadConfigured()
 }
 
-// Scan scans the configured service directory and stores package metadata
-// together with effective service config.
+// Scan scans the configured service directory and records package metadata.
 func (m *Manager) Scan() error {
 	return m.runtime.Scan()
 }
 
 // Entries returns a snapshot of discovered services, including effective config
-// and runtime status.
+// and runtime status, sorted by name.
 func (m *Manager) Entries() []ServiceEntry {
-	return m.runtime.Entries()
-}
-
-// Discovered returns scanned service metadata snapshot.
-func (m *Manager) Discovered() []DiscoveredService {
-	return m.runtime.Discovered()
-}
-
-// StartByName starts a previously scanned service and returns its public
-// runtime projection, never the backend instance handle.
-func (m *Manager) StartByName(name string) (*ServiceRecord, error) {
-	running, err := m.runtime.StartByName(name)
-	if err != nil {
-		return nil, err
+	snapshots := m.runtime.Entries()
+	out := make([]ServiceEntry, 0, len(snapshots))
+	for _, snapshot := range snapshots {
+		out = append(out, ServiceEntry{Snapshot: snapshot, Config: currentServiceConfig(snapshot.Name)})
 	}
-	return running.SnapshotRecord(), nil
+	return out
 }
 
-// Start starts a previously scanned service by name.
+// Running returns the published records of running services, sorted by
+// InstanceID. Records include routes and transports.
+func (m *Manager) Running() []*spec.ServiceRecord {
+	records := m.registry.List()
+	sort.Slice(records, func(i, j int) bool { return records[i].InstanceID < records[j].InstanceID })
+	return records
+}
+
+// Start rescans and starts a service by name.
 func (m *Manager) Start(name string) error {
 	if err := m.runtime.Scan(); err != nil {
 		return err
@@ -227,21 +187,6 @@ func (m *Manager) TempDirRequiresRestart() bool {
 	}
 	_, tempDir := conf.GetServicePaths()
 	return m.runtime.TempDirRequiresRestart(tempDir)
-}
-
-// StartConfigured starts all discovered services whose effective config enables
-// auto-start.
-func (m *Manager) StartConfigured() error {
-	return m.runtime.StartConfigured()
-}
-
-// Load extracts, loads, registers and wires a single service package.
-func (m *Manager) Load(path string) (*ServiceRecord, error) {
-	running, err := m.runtime.Load(path)
-	if err != nil {
-		return nil, err
-	}
-	return running.SnapshotRecord(), nil
 }
 
 // ServeHTTP dispatches requests that did not match host routes to the current

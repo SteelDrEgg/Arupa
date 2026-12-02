@@ -1,14 +1,17 @@
 package service
 
 import (
+	"maps"
 	"strings"
 
-	"arupa/internal/auth"
 	"arupa/internal/conf"
+	"arupa/internal/service/spec"
 )
 
 const defaultServiceName = "default"
 
+// currentServiceConfig returns the effective configuration of a service:
+// Services.default overlaid with Services.<name>.
 func currentServiceConfig(name string) conf.Service {
 	current, _ := currentServiceOperationConfig(name)
 	return current
@@ -32,13 +35,50 @@ func currentServiceOperationConfig(name string) (conf.Service, string) {
 	return current, tempDir
 }
 
-func currentServiceAccess(name string) auth.AccessPolicy {
+// launchConfig converts the effective configuration into what the runner needs
+// to start a service, together with the extraction directory. The checksum is
+// parsed here, by the configuration layer that also validates it, so the
+// runner only compares digests. An error means the configured checksum is
+// invalid (configuration validation normally rejects that earlier).
+func launchConfig(name string) (spec.LaunchConfig, string, error) {
+	current, tempDir := currentServiceOperationConfig(name)
+	digest, _, err := current.SHA256Checksum()
+	if err != nil {
+		return spec.LaunchConfig{}, tempDir, err
+	}
+	return spec.LaunchConfig{
+		RunAsUser:      current.RunAsUser,
+		ChecksumSHA256: digest,
+		Params:         maps.Clone(current.Params),
+	}, tempDir, nil
+}
+
+// restartPolicy converts the effective Restart setting. An error means the
+// configured policy is invalid.
+func restartPolicy(name string) (spec.RestartPolicy, error) {
+	parsed, err := conf.ParseRestartPolicy(currentServiceConfig(name).Restart)
+	if err != nil {
+		return spec.RestartPolicy{}, err
+	}
+	policy := spec.RestartPolicy{MaxRetries: parsed.MaxRetries}
+	switch parsed.Mode {
+	case conf.RestartAlways:
+		policy.Mode = spec.RestartAlways
+	case conf.RestartOnFailure:
+		policy.Mode = spec.RestartOnFailure
+	default:
+		policy.Mode = spec.RestartNo
+	}
+	return policy, nil
+}
+
+func currentServiceAccess(name string) spec.AccessPolicy {
 	allows := conf.GetServiceAllows(defaultServiceName, name)
 	groups := allows[0]
 	if name != defaultServiceName && allows[1] != nil {
 		groups = allows[1]
 	}
-	return auth.AccessPolicy{Groups: groups}
+	return spec.AccessPolicy{Groups: groups}
 }
 
 func configuredServiceNames() []string {

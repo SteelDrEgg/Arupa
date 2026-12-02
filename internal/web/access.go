@@ -2,9 +2,8 @@ package web
 
 import (
 	"net/http"
-	"sort"
-	"strings"
 
+	"arupa/internal/admin"
 	"arupa/internal/conf"
 	"arupa/internal/netx"
 )
@@ -21,90 +20,42 @@ type accessRuleView struct {
 	Groups []string `json:"groups"`
 }
 
-func startAccessConfig(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/access", management(conf.APICapabilityAccess, handleAccess))
-	mux.HandleFunc("PUT /api/access", management(conf.APICapabilityAccess, handlePutAccess))
-	mux.HandleFunc("DELETE /api/access", management(conf.APICapabilityAccess, handleDeleteAccess))
-}
-
-func handleAccess(w http.ResponseWriter, _ *http.Request) {
-	allow := conf.GetRouteAllow()
-	rules := make([]accessRuleView, 0, len(allow))
-	for key, groups := range allow {
-		pattern, err := netx.ParseMethodPathPattern(key)
+func startAccessConfig(mux *http.ServeMux, a *admin.Admin) {
+	mux.HandleFunc("GET /api/access", management(conf.APICapabilityAccess, func(w http.ResponseWriter, _ *http.Request) {
+		rules := a.AccessRules()
+		views := make([]accessRuleView, 0, len(rules))
+		for _, rule := range rules {
+			views = append(views, accessRuleView{Method: rule.Method, Path: rule.Path, Groups: rule.Groups})
+		}
+		_ = netx.WriteSuccess(w, "Access rules fetched", map[string]any{"rules": views})
+	}))
+	mux.HandleFunc("PUT /api/access", management(conf.APICapabilityAccess, func(w http.ResponseWriter, r *http.Request) {
+		var request accessRuleRequest
+		if !decodeRequest(w, r, &request) {
+			return
+		}
+		rule, err := a.PutAccessRule(request.Method, request.Path, request.Groups)
 		if err != nil {
-			continue
+			fail(w, err)
+			return
 		}
-		rules = append(rules, accessRuleView{
-			Method: pattern.Method,
-			Path:   pattern.Path,
-			Groups: groups,
+		_ = netx.WriteSuccess(w, "Access rule updated", accessRuleView{
+			Method: rule.Method, Path: rule.Path, Groups: rule.Groups,
 		})
-	}
-	sort.Slice(rules, func(i, j int) bool {
-		if rules[i].Path == rules[j].Path {
-			return rules[i].Method < rules[j].Method
+	}))
+	mux.HandleFunc("DELETE /api/access", management(conf.APICapabilityAccess, func(w http.ResponseWriter, r *http.Request) {
+		var request accessRuleRequest
+		if !decodeRequest(w, r, &request) {
+			return
 		}
-		return rules[i].Path < rules[j].Path
-	})
-	_ = netx.WriteSuccess(w, "Access rules fetched", map[string]any{"rules": rules})
-}
-
-func handlePutAccess(w http.ResponseWriter, r *http.Request) {
-	var request accessRuleRequest
-	if !decodeRequest(w, r, &request) {
-		return
-	}
-	if request.Groups == nil {
-		_ = netx.WriteBadRequest(w, "groups is required and cannot be null")
-		return
-	}
-	key, ok := accessRuleKey(w, request)
-	if !ok {
-		return
-	}
-	if err := conf.Update(conf.Set(
-		conf.JoinPath(string(conf.ConfigFieldRoute), string(conf.RouteFieldAllow), key),
-		append([]string(nil), (*request.Groups)...),
-	)); err != nil {
-		_ = netx.WriteInternalServerError(w, "Failed to update access rule", err)
-		return
-	}
-	pattern, _ := netx.ParseMethodPathPattern(key)
-	_ = netx.WriteSuccess(w, "Access rule updated", accessRuleView{
-		Method: pattern.Method, Path: pattern.Path, Groups: *request.Groups,
-	})
-}
-
-func handleDeleteAccess(w http.ResponseWriter, r *http.Request) {
-	var request accessRuleRequest
-	if !decodeRequest(w, r, &request) {
-		return
-	}
-	key, ok := accessRuleKey(w, request)
-	if !ok {
-		return
-	}
-	if err := conf.Update(conf.Remove(
-		conf.JoinPath(string(conf.ConfigFieldRoute), string(conf.RouteFieldAllow), key),
-	)); err != nil {
-		_ = netx.WriteInternalServerError(w, "Failed to delete access rule", err)
-		return
-	}
-	pattern, _ := netx.ParseMethodPathPattern(key)
-	_ = netx.WriteSuccess(w, "Access rule deleted", map[string]string{
-		"method": pattern.Method,
-		"path":   pattern.Path,
-	})
-}
-
-func accessRuleKey(w http.ResponseWriter, request accessRuleRequest) (string, bool) {
-	request.Method = strings.TrimSpace(request.Method)
-	request.Path = strings.TrimSpace(request.Path)
-	key, err := netx.FormatMethodPathPattern(request.Method, request.Path)
-	if err != nil {
-		_ = netx.WriteBadRequest(w, err.Error())
-		return "", false
-	}
-	return key, true
+		rule, err := a.DeleteAccessRule(request.Method, request.Path)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		_ = netx.WriteSuccess(w, "Access rule deleted", map[string]string{
+			"method": rule.Method,
+			"path":   rule.Path,
+		})
+	}))
 }

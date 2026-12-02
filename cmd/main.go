@@ -37,18 +37,16 @@ func main() {
 	if opts.Username != "" {
 		logger := bootstrapLogger.With("component", "kernel", "from", "cli")
 		if err := createOrUpdateUser(opts.ConfigPath, opts.Username, opts.Password); err != nil {
-			logger.Error("failed to write user to config", "path", opts.ConfigPath, "user", opts.Username, "err", err)
-			os.Exit(1)
+			exitWithError(err)
 		}
 		logger.Info("user written to config", "path", opts.ConfigPath, "user", opts.Username)
 		return
 	}
 
-	loadServerConfig(opts.ConfigPath, bootstrapLogger)
+	loadServerConfig(opts.ConfigPath)
 	logger := logx.New(conf.GetLog(), os.Stdout)
 	slog.SetDefault(logger)
 	if err := runServer(logger); err != nil {
-		logger.With("component", "kernel", "from", "server").Error("server stopped with error", "err", err)
-		os.Exit(1)
+		exitWithError(err)
 	}
 }

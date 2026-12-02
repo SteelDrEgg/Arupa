@@ -1,74 +1,24 @@
-// Package service assembles and exposes the kernel service system.
-//
-// Backend-neutral declarations live in spec. These aliases keep the public
-// facade compact while callers migrate independently from the implementation
-// package layout.
+// Package service is the composition root and public facade of the kernel
+// service system. It is the only package under internal/service that reads
+// host configuration (internal/conf); every subpackage receives what it needs
+// through spec types and injected functions.
 package service
 
 import (
-	"arupa/internal/service/catalog"
+	"arupa/internal/conf"
 	"arupa/internal/service/spec"
 	"arupa/internal/service/supervisor"
 )
 
-type User = spec.User
-type AccessPolicy = spec.AccessPolicy
-
-const ContractVersion = spec.ContractVersion
-
-type TransportType = spec.TransportType
-
-const (
-	TransportStatic   = spec.TransportStatic
-	TransportHTTP     = spec.TransportHTTP
-	TransportSocketIO = spec.TransportSocketIO
-	TransportProxy    = spec.TransportProxy
-)
-
-type ProxyNetwork = spec.ProxyNetwork
-
-const (
-	ProxyInherited = spec.ProxyInherited
-	ProxyUnix      = spec.ProxyUnix
-	ProxyTCP       = spec.ProxyTCP
-)
-
-type ProxyTarget = spec.ProxyTarget
-type Transport = spec.Transport
-type RewriteRule = spec.RewriteRule
-type HTTPRoute = spec.HTTPRoute
-type SocketIORoute = spec.SocketIORoute
-type Route = spec.Route
-type RegistrationFailure = spec.RegistrationFailure
-type RegistrationResult = spec.RegistrationResult
-type InheritedListener = spec.InheritedListener
-type RegisterResult = spec.RegisterResult
-type RegisterRequest = spec.RegisterRequest
-type HTTPRequest = spec.HTTPRequest
-type HTTPResponse = spec.HTTPResponse
-type SocketEvent = spec.SocketEvent
-type EmitInstruction = spec.EmitInstruction
-type ServiceMessage = spec.ServiceMessage
-type ParamsPatch = spec.ParamsPatch
-type ServiceRecord = spec.ServiceRecord
-type ExitResult = spec.ExitResult
-type DiscoveredService = catalog.DiscoveredService
-type ServiceEntry = supervisor.ServiceEntry
+// ServiceStatus describes the runtime lifecycle state of a service.
 type ServiceStatus = supervisor.ServiceStatus
 
-const (
-	ServiceStatusDiscovered = supervisor.ServiceStatusDiscovered
-	ServiceStatusStarting   = supervisor.ServiceStatusStarting
-	ServiceStatusRunning    = supervisor.ServiceStatusRunning
-	ServiceStatusDegraded   = supervisor.ServiceStatusDegraded
-	ServiceStatusStopping   = supervisor.ServiceStatusStopping
-	ServiceStatusFailed     = supervisor.ServiceStatusFailed
-	ServiceStatusBackoff    = supervisor.ServiceStatusBackoff
-	ServiceStatusExited     = supervisor.ServiceStatusExited
-)
+// ExitResult reports the actual termination of a service backend.
+type ExitResult = spec.ExitResult
 
-type serviceConn = spec.Conn
-type Emitter = spec.Emitter
-type ServiceMessageDispatcher = spec.MessageDispatcher
-type ParamsStore = spec.ParamsStore
-type ResourceRegistrar = spec.ResourceRegistrar
+// ServiceEntry is a snapshot of a discovered service: package metadata and
+// runtime state from the supervisor plus the effective host configuration.
+type ServiceEntry struct {
+	supervisor.Snapshot
+	Config conf.Service
+}

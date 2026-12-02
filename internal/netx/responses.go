@@ -2,18 +2,20 @@ package netx
 
 import (
 	"encoding/json"
+	"log/slog"
 	"net/http"
+
+	"arupa/internal/errs"
 )
 
-// APIResponse represents a standard API response structure
+// APIResponse represents a successful API response.
 type APIResponse struct {
 	Success bool        `json:"success"`
 	Message string      `json:"message"`
 	Data    interface{} `json:"data,omitempty"`
-	Error   string      `json:"error,omitempty"`
 }
 
-// AuthResponse represents authentication-related responses
+// AuthResponse represents a successful authentication-related response.
 type AuthResponse struct {
 	Success  bool   `json:"success"`
 	Message  string `json:"message"`
@@ -21,11 +23,23 @@ type AuthResponse struct {
 	Token    string `json:"token,omitempty"`
 }
 
-// ErrorResponse represents error responses
+// ErrorResponse is the HTTP error envelope. It never carries file positions'
+// file names or underlying causes.
 type ErrorResponse struct {
-	Success bool   `json:"success"`
+	Success bool          `json:"success"`
+	Message string        `json:"message"`
+	Code    string        `json:"code"`
+	Field   string        `json:"field,omitempty"`
+	Details []ErrorDetail `json:"details,omitempty"`
+}
+
+// ErrorDetail is one individual problem inside an ErrorResponse.
+type ErrorDetail struct {
+	Code    string `json:"code"`
 	Message string `json:"message"`
-	Error   string `json:"error"`
+	Field   string `json:"field,omitempty"`
+	Line    int    `json:"line,omitempty"`
+	Column  int    `json:"column,omitempty"`
 }
 
 // WriteJSON writes a JSON response with the specified status code
@@ -44,18 +58,61 @@ func WriteSuccess(w http.ResponseWriter, message string, data interface{}) error
 	})
 }
 
-// WriteError writes an error JSON response
-func WriteError(w http.ResponseWriter, statusCode int, message string, err error) error {
+// WriteErr writes err as the error envelope. Errors that are not *errs.Error
+// use the fallback kind. Internal errors are logged in full and answered with
+// a generic message.
+func WriteErr(w http.ResponseWriter, err error, fallback errs.Kind) error {
+	e := errs.From(err, fallback, "")
 	response := ErrorResponse{
 		Success: false,
+		Message: e.Message,
+		Code:    e.EffectiveCode(),
+		Field:   e.Field,
+	}
+	if e.Kind == errs.KindInternal {
+		logInternal(err)
+		response = ErrorResponse{Success: false, Message: "internal error", Code: e.EffectiveCode()}
+	} else {
+		for _, d := range e.Details {
+			response.Details = append(response.Details, errorDetail(d))
+		}
+		// A single positioned error (e.g. a TOML syntax error) carries its
+		// line and column in one detail entry; the file path is never sent.
+		if len(e.Details) == 0 && e.Pos != nil && (e.Pos.Line > 0 || e.Pos.Column > 0) {
+			response.Details = []ErrorDetail{errorDetail(e)}
+		}
+	}
+	return WriteJSON(w, e.Kind.HTTPStatus(), response)
+}
+
+func errorDetail(d *errs.Error) ErrorDetail {
+	detail := ErrorDetail{Code: d.EffectiveCode(), Message: d.Message, Field: d.Field}
+	if d.Pos != nil {
+		detail.Line, detail.Column = d.Pos.Line, d.Pos.Column
+	}
+	return detail
+}
+
+func logInternal(err error) {
+	slog.Default().Error("internal error", "component", "kernel", "from", "http", "err", err)
+}
+
+// writeKind writes a curated message with the generic code of kind.
+func writeKind(w http.ResponseWriter, kind errs.Kind, message string) error {
+	return WriteJSON(w, kind.HTTPStatus(), ErrorResponse{Success: false, Message: message, Code: kind.Code()})
+}
+
+// WriteError writes an error response for an arbitrary status. err is logged
+// for server errors and never sent to the client.
+func WriteError(w http.ResponseWriter, statusCode int, message string, err error) error {
+	if err != nil && statusCode >= http.StatusInternalServerError {
+		logInternal(err)
+	}
+	return WriteJSON(w, statusCode, ErrorResponse{
+		Success: false,
 		Message: message,
-	}
-
-	if err != nil {
-		response.Error = err.Error()
-	}
-
-	return WriteJSON(w, statusCode, response)
+		Code:    errs.KindForStatus(statusCode).Code(),
+	})
 }
 
 // WriteAuthSuccess writes a successful authentication response
@@ -73,45 +130,22 @@ func WriteAuthSuccessWithToken(w http.ResponseWriter, message string, username s
 	})
 }
 
-// WriteAuthError writes an authentication error response
-func WriteAuthError(w http.ResponseWriter, statusCode int, message string) error {
-	return WriteJSON(w, statusCode, AuthResponse{
-		Success: false,
-		Message: message,
-	})
-}
-
 // WriteMethodNotAllowed writes a method not allowed response
 func WriteMethodNotAllowed(w http.ResponseWriter) error {
-	return WriteError(w, http.StatusMethodNotAllowed, "Method not allowed", nil)
+	return writeKind(w, errs.KindMethodNotAllowed, "Method not allowed")
 }
 
 // WriteNotFound writes a not-found response.
 func WriteNotFound(w http.ResponseWriter) error {
-	return WriteError(w, http.StatusNotFound, "Not found", nil)
+	return writeKind(w, errs.KindNotFound, "Not found")
 }
 
 // WriteBadRequest writes a bad request response
 func WriteBadRequest(w http.ResponseWriter, message string) error {
-	return WriteError(w, http.StatusBadRequest, message, nil)
+	return writeKind(w, errs.KindInvalid, message)
 }
 
 // WritePayloadTooLarge writes a payload-too-large response.
 func WritePayloadTooLarge(w http.ResponseWriter, message string) error {
-	return WriteError(w, http.StatusRequestEntityTooLarge, message, nil)
-}
-
-// WriteUnauthorized writes an unauthorized response
-func WriteUnauthorized(w http.ResponseWriter, message string) error {
-	return WriteAuthError(w, http.StatusUnauthorized, message)
-}
-
-// WriteForbidden writes a permission-denied response.
-func WriteForbidden(w http.ResponseWriter, message string) error {
-	return WriteError(w, http.StatusForbidden, message, nil)
-}
-
-// WriteInternalServerError writes an internal server error response
-func WriteInternalServerError(w http.ResponseWriter, message string, err error) error {
-	return WriteError(w, http.StatusInternalServerError, message, err)
+	return writeKind(w, errs.KindTooLarge, message)
 }

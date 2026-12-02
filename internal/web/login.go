@@ -1,10 +1,11 @@
 package web
 
 import (
-	"arupa/internal/auth"
-	"arupa/internal/netx"
-	"encoding/json"
 	"net/http"
+
+	"arupa/internal/auth"
+	"arupa/internal/errs"
+	"arupa/internal/netx"
 )
 
 // LoginRequest represents the login request payload
@@ -12,6 +13,12 @@ type LoginRequest struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
 }
+
+var (
+	errMethodNotAllowed = errs.New(errs.KindMethodNotAllowed, "", "method not allowed")
+	errInvalidLogin     = errs.New(errs.KindUnauthenticated, CodeInvalidCredential, "invalid username or password")
+	errNotAuthenticated = errs.New(errs.KindUnauthenticated, CodeUnauthenticated, "not authenticated")
+)
 
 // StartLogin registers all login-related routes with the given mux
 // TODO: api location better be dynamic
@@ -25,68 +32,60 @@ func StartLogin(mux *http.ServeMux) {
 // handleLogin processes login requests
 func handleLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		netx.WriteMethodNotAllowed(w)
+		fail(w, errMethodNotAllowed)
 		return
 	}
 
+	limitBody(w, r)
 	var loginReq LoginRequest
-	if err := json.NewDecoder(r.Body).Decode(&loginReq); err != nil {
-		netx.WriteBadRequest(w, "Invalid request format")
+	if !decodeBody(w, r, &loginReq, false) {
 		return
 	}
 
-	// Verify credentials using user.go functions
 	if !auth.VerifyPassword(loginReq.Username, loginReq.Password) {
-		netx.WriteUnauthorized(w, "Invalid username or password")
+		fail(w, errInvalidLogin)
 		return
 	}
 
-	// Create session using cookie.go functions
 	token, err := auth.CreateSession(loginReq.Username)
 	if err != nil {
-		netx.WriteInternalServerError(w, "Failed to create session", err)
+		fail(w, err)
 		return
 	}
 
-	// Set cookie
 	auth.SetCookie(w, token)
 
 	// Return both cookie (for browser) and token (for frontend token-based auth)
-	netx.WriteAuthSuccessWithToken(w, "Login successful", loginReq.Username, token)
+	_ = netx.WriteAuthSuccessWithToken(w, "Login successful", loginReq.Username, token)
 }
 
 // handleLogout processes logout requests
 func handleLogout(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		netx.WriteMethodNotAllowed(w)
+		fail(w, errMethodNotAllowed)
 		return
 	}
 
-	// Get token from cookie
-	token, exists := auth.GetTokenFromCookie(r)
-	if exists {
-		// Delete session
+	if token, exists := auth.TokenFromRequest(r); exists {
 		auth.DeleteSession(token)
 	}
-
-	// Clear cookie
 	auth.ClearCookie(w)
 
-	netx.WriteAuthSuccess(w, "Logout successful", "")
+	_ = netx.WriteAuthSuccess(w, "Logout successful", "")
 }
 
 // handleCheckAuth checks if the user is authenticated
 func handleCheckAuth(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		netx.WriteMethodNotAllowed(w)
+		fail(w, errMethodNotAllowed)
 		return
 	}
 
 	username, authenticated := auth.IsAuthenticated(r)
 	if !authenticated {
-		netx.WriteUnauthorized(w, "Not authenticated")
+		fail(w, errNotAuthenticated)
 		return
 	}
 
-	netx.WriteAuthSuccess(w, "Authenticated", username)
+	_ = netx.WriteAuthSuccess(w, "Authenticated", username)
 }

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"arupa/internal/access"
 	"arupa/internal/auth"
 	"arupa/internal/netx"
 	"arupa/internal/service/spec"
@@ -193,16 +194,16 @@ func (b *Bridge) handleAny(namespace string, client *socket.Socket, args []any) 
 		return
 	}
 	user := auth.UserFromSocket(client)
-	if decision := current.endpoint.AccessPolicy().Check(user); decision != auth.AccessAllowed {
+	if decision := current.endpoint.AccessPolicy().Check(user); decision != access.AccessAllowed {
 		b.emitAccessError(client, event, decision)
 		return
 	}
-	if decision := current.decl.Access.Check(user); decision != auth.AccessAllowed {
+	if decision := current.decl.Access.Check(user); decision != access.AccessAllowed {
 		b.emitAccessError(client, event, decision)
 		return
 	}
 	if policy, protected := current.eventAccess(event); protected {
-		if decision := policy.Check(user); decision != auth.AccessAllowed {
+		if decision := policy.Check(user); decision != access.AccessAllowed {
 			b.emitAccessError(client, event, decision)
 			return
 		}
@@ -219,10 +220,10 @@ func (b *Bridge) handleDisconnect(current owner, namespace, socketID string, use
 	b.handle(current, namespace, event, socketID, user, data)
 }
 
-func (b *Bridge) emitAccessError(client *socket.Socket, event string, decision auth.AccessDecision) {
+func (b *Bridge) emitAccessError(client *socket.Socket, event string, decision access.AccessDecision) {
 	code := "FORBIDDEN"
 	message := "access forbidden"
-	if decision == auth.AccessAuthenticationRequired {
+	if decision == access.AccessAuthenticationRequired {
 		code = "UNAUTHORIZED"
 		message = "authentication required"
 	}
@@ -233,11 +234,11 @@ func (b *Bridge) emitAccessError(client *socket.Socket, event string, decision a
 	}
 }
 
-func accessError(decision auth.AccessDecision) *socket.ExtendedError {
+func accessError(decision access.AccessDecision) *socket.ExtendedError {
 	switch decision {
-	case auth.AccessAuthenticationRequired:
+	case access.AccessAuthenticationRequired:
 		return socket.NewExtendedError("Unauthorized", "authentication required")
-	case auth.AccessForbidden:
+	case access.AccessForbidden:
 		return socket.NewExtendedError("Forbidden", "access forbidden")
 	default:
 		return nil

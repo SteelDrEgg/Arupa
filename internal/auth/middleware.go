@@ -3,15 +3,20 @@ package auth
 import (
 	"context"
 	"net/http"
-	"strings"
 
 	"arupa/internal/conf"
+	"arupa/internal/errs"
 	"arupa/internal/netx"
 
 	"github.com/zishang520/socket.io/servers/socket/v3"
 )
 
 type userContextKey struct{}
+
+var (
+	errUnauthenticated = errs.New(errs.KindUnauthenticated, "auth.unauthenticated", "authentication required")
+	errForbidden       = errs.New(errs.KindForbidden, "auth.forbidden", "access forbidden")
+)
 
 // WithUser authenticates each HTTP request once and stores the result in its
 // context for host and service handlers to reuse.
@@ -39,7 +44,7 @@ func RequireAuth(next http.HandlerFunc) http.HandlerFunc {
 				http.Redirect(w, r, page, http.StatusSeeOther)
 				return
 			}
-			_ = netx.WriteUnauthorized(w, "Not authenticated")
+			_ = netx.WriteErr(w, errUnauthenticated, errs.KindUnauthenticated)
 			return
 		}
 		next(w, r)
@@ -96,22 +101,13 @@ func matchRouteAccess(method, path string, allow map[string][]string) (string, [
 func WriteAccessError(w http.ResponseWriter, decision AccessDecision) bool {
 	switch decision {
 	case AccessAuthenticationRequired:
-		_ = netx.WriteUnauthorized(w, "authentication required")
+		_ = netx.WriteErr(w, errUnauthenticated, errs.KindUnauthenticated)
 		return true
 	case AccessForbidden:
-		_ = netx.WriteError(w, http.StatusForbidden, "access forbidden", nil)
+		_ = netx.WriteErr(w, errForbidden, errs.KindForbidden)
 		return true
 	default:
 		return false
-	}
-}
-
-// RequireAuthSocketIO is a middleware that checks authentication for protected Socket.IO endpoints
-func RequireAuthSocketIO(client *socket.Socket, next func(*socket.ExtendedError)) {
-	if _, ok := AuthenticateSocketIO(client); ok {
-		next(nil)
-	} else {
-		next(socket.NewExtendedError("Unauthorized", "authentication required"))
 	}
 }
 
@@ -122,39 +118,23 @@ func AuthenticateSocketIO(client *socket.Socket) (User, bool) {
 		return User{}, false
 	}
 
-	var token string
+	headers := http.Header{}
 	for key, raw := range client.Handshake().Headers {
-		if !strings.EqualFold(key, "Cookie") {
-			continue
-		}
 		switch values := raw.(type) {
 		case []string:
-			if len(values) > 0 {
-				token = cookieToken(values[0])
+			for _, v := range values {
+				headers.Add(key, v)
 			}
 		case string:
-			token = cookieToken(values)
-		}
-		break
-	}
-	if token == "" {
-		for key, raw := range client.Handshake().Headers {
-			if !strings.EqualFold(key, "Authorization") {
-				continue
-			}
-			switch values := raw.(type) {
-			case []string:
-				if len(values) > 0 {
-					token = strings.TrimPrefix(values[0], "Bearer ")
-				}
-			case string:
-				token = strings.TrimPrefix(values, "Bearer ")
-			}
-			break
+			headers.Add(key, values)
 		}
 	}
-	username, ok := ValidateSession(token)
+	token, ok := tokenFromHeaders(headers)
 	if !ok {
+		return User{}, false
+	}
+	username, valid := ValidateSession(token)
+	if !valid {
 		return User{}, false
 	}
 	return UserForUsername(username), true
@@ -163,14 +143,4 @@ func AuthenticateSocketIO(client *socket.Socket) (User, bool) {
 func UserFromSocket(client *socket.Socket) User {
 	user, _ := AuthenticateSocketIO(client)
 	return user
-}
-
-func cookieToken(header string) string {
-	for _, part := range strings.Split(header, ";") {
-		part = strings.TrimSpace(part)
-		if strings.HasPrefix(part, CookieName+"=") {
-			return strings.TrimPrefix(part, CookieName+"=")
-		}
-	}
-	return ""
 }

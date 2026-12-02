@@ -1,14 +1,15 @@
 package web
 
 import (
-	"arupa/internal/conf"
-	"arupa/internal/netx"
-	"arupa/internal/service"
-	"fmt"
 	"net/http"
-	"sort"
 	"strings"
 	"time"
+
+	"arupa/internal/admin"
+	"arupa/internal/conf"
+	"arupa/internal/errs"
+	"arupa/internal/netx"
+	"arupa/internal/service"
 )
 
 // serviceView is the catalog row returned to the management UI. It combines
@@ -47,97 +48,84 @@ type serviceListInclude struct {
 
 // StartService registers service management endpoints used by frontend pages.
 // All service endpoints are protected.
-func StartService(mux *http.ServeMux, sm *service.Manager) {
+func StartService(mux *http.ServeMux, a *admin.Admin) {
 	mux.HandleFunc("GET /api/service/discovered", management(conf.APICapabilityService, func(w http.ResponseWriter, r *http.Request) {
-		handleServiceDiscovered(w, r, sm)
+		handleServiceDiscovered(w, r, a)
 	}))
-	mux.HandleFunc("GET /api/service/running", management(conf.APICapabilityService, func(w http.ResponseWriter, r *http.Request) {
-		handleServiceRunning(w, r, sm)
+	mux.HandleFunc("GET /api/service/running", management(conf.APICapabilityService, func(w http.ResponseWriter, _ *http.Request) {
+		_ = netx.WriteSuccess(w, "Running services fetched", map[string]any{
+			"services": a.Running(),
+		})
 	}))
 	mux.HandleFunc("GET /api/service/detail/{name}", management(conf.APICapabilityService, func(w http.ResponseWriter, r *http.Request) {
-		handleServiceDetail(w, r, sm)
+		handleServiceDetail(w, r, a)
 	}))
 	mux.HandleFunc("POST /api/service/start/{name}", management(conf.APICapabilityService, func(w http.ResponseWriter, r *http.Request) {
-		handleServiceStart(w, r, sm)
+		name := servicePathName(r)
+		if err := a.StartService(name); err != nil {
+			fail(w, err)
+			return
+		}
+		_ = netx.WriteSuccess(w, "Service started", map[string]any{"name": name})
 	}))
 	mux.HandleFunc("POST /api/service/stop/{name}", management(conf.APICapabilityService, func(w http.ResponseWriter, r *http.Request) {
-		handleServiceStop(w, r, sm)
+		name := servicePathName(r)
+		if err := a.StopService(name); err != nil {
+			fail(w, err)
+			return
+		}
+		_ = netx.WriteSuccess(w, "Service stopped", map[string]any{"name": name})
 	}))
 	mux.HandleFunc("POST /api/service/restart/{name}", management(conf.APICapabilityService, func(w http.ResponseWriter, r *http.Request) {
-		handleServiceRestart(w, r, sm)
+		name := servicePathName(r)
+		if err := a.RestartService(name); err != nil {
+			fail(w, err)
+			return
+		}
+		_ = netx.WriteSuccess(w, "Service restarted", map[string]any{"name": name})
 	}))
-	startServiceConfig(mux, sm)
+	startServiceConfig(mux, a)
+}
+
+func servicePathName(r *http.Request) string {
+	return strings.TrimSpace(r.PathValue("name"))
 }
 
 // handleServiceDiscovered scans the service directory and returns the
 // lightweight discovered-service projection.
-func handleServiceDiscovered(w http.ResponseWriter, r *http.Request, sm *service.Manager) {
-	if r.Method != http.MethodGet {
-		netx.WriteMethodNotAllowed(w)
-		return
-	}
-
+func handleServiceDiscovered(w http.ResponseWriter, r *http.Request, a *admin.Admin) {
 	include, err := parseServiceListInclude(r)
 	if err != nil {
-		netx.WriteBadRequest(w, err.Error())
+		fail(w, err)
 		return
 	}
-
-	if err := sm.Scan(); err != nil {
-		netx.WriteInternalServerError(w, "Failed to read service directory", err)
+	entries, err := a.Discovered()
+	if err != nil {
+		fail(w, err)
 		return
 	}
-	entries := sm.Entries()
 	services := make([]serviceView, 0, len(entries))
 	for _, entry := range entries {
 		services = append(services, newServiceView(entry, include))
 	}
-
-	netx.WriteSuccess(w, "Discovered services fetched", map[string]any{
+	_ = netx.WriteSuccess(w, "Discovered services fetched", map[string]any{
 		"services": services,
 	})
 }
 
-// handleServiceRunning returns registered runtime instances without scanning
-// the service directory. Records may include routes and transports.
-func handleServiceRunning(w http.ResponseWriter, r *http.Request, sm *service.Manager) {
-	if r.Method != http.MethodGet {
-		netx.WriteMethodNotAllowed(w)
-		return
-	}
-
-	running := sm.Registry().List()
-	sort.Slice(running, func(i, j int) bool {
-		return running[i].InstanceID < running[j].InstanceID
-	})
-	netx.WriteSuccess(w, "Running services fetched", map[string]any{
-		"services": running,
-	})
-}
-
-func handleServiceDetail(w http.ResponseWriter, r *http.Request, sm *service.Manager) {
-	name := strings.TrimSpace(r.PathValue("name"))
-	if name == "" {
-		netx.WriteBadRequest(w, "Service name is required")
-		return
-	}
-	if err := sm.Scan(); err != nil {
-		netx.WriteInternalServerError(w, "Failed to read service directory", err)
-		return
-	}
-
+// handleServiceDetail validates include before the directory is scanned.
+func handleServiceDetail(w http.ResponseWriter, r *http.Request, a *admin.Admin) {
 	include, err := parseServiceListInclude(r)
 	if err != nil {
-		netx.WriteBadRequest(w, err.Error())
+		fail(w, err)
 		return
 	}
-	for _, entry := range sm.Entries() {
-		if entry.Name == name {
-			netx.WriteSuccess(w, "Service fetched", newServiceView(entry, include))
-			return
-		}
+	entry, err := a.ServiceDetail(servicePathName(r))
+	if err != nil {
+		fail(w, err)
+		return
 	}
-	netx.WriteNotFound(w)
+	_ = netx.WriteSuccess(w, "Service fetched", newServiceView(entry, include))
 }
 
 // parseServiceListInclude parses additive response fields from repeated and
@@ -155,7 +143,8 @@ func parseServiceListInclude(r *http.Request) (serviceListInclude, error) {
 			case "params":
 				include.params = true
 			default:
-				return serviceListInclude{}, fmt.Errorf("unsupported include field %q", field)
+				return serviceListInclude{}, errs.Newf(errs.KindInvalid, CodeInvalidQuery,
+					"unsupported include field %q", field).WithField("include")
 			}
 		}
 	}
@@ -177,7 +166,7 @@ func newServiceView(entry service.ServiceEntry, include serviceListInclude) serv
 	view := serviceView{
 		Name:            entry.Name,
 		Version:         entry.Version,
-		Type:            entry.Type,
+		Type:            string(entry.Type),
 		ContractVersion: entry.ContractVersion,
 		Command:         entry.Command,
 		PackagePath:     entry.PackagePath,
@@ -189,61 +178,4 @@ func newServiceView(entry service.ServiceEntry, include serviceListInclude) serv
 		view.Metadata = entry.Metadata
 	}
 	return view
-}
-
-func handleServiceStart(w http.ResponseWriter, r *http.Request, sm *service.Manager) {
-	name, ok := serviceNameFromPath(w, r)
-	if !ok {
-		return
-	}
-
-	if err := sm.Start(name); err != nil {
-		netx.WriteBadRequest(w, fmt.Sprintf("Failed to start service %q: %v", name, err))
-		return
-	}
-
-	netx.WriteSuccess(w, "Service started", map[string]any{
-		"name": name,
-	})
-}
-
-func handleServiceStop(w http.ResponseWriter, r *http.Request, sm *service.Manager) {
-	name, ok := serviceNameFromPath(w, r)
-	if !ok {
-		return
-	}
-
-	if err := sm.Stop(name); err != nil {
-		netx.WriteBadRequest(w, fmt.Sprintf("Failed to stop service %q: %v", name, err))
-		return
-	}
-
-	netx.WriteSuccess(w, "Service stopped", map[string]any{
-		"name": name,
-	})
-}
-
-func handleServiceRestart(w http.ResponseWriter, r *http.Request, sm *service.Manager) {
-	name, ok := serviceNameFromPath(w, r)
-	if !ok {
-		return
-	}
-
-	if err := sm.Restart(name); err != nil {
-		netx.WriteBadRequest(w, fmt.Sprintf("Failed to restart service %q: %v", name, err))
-		return
-	}
-
-	netx.WriteSuccess(w, "Service restarted", map[string]any{
-		"name": name,
-	})
-}
-
-func serviceNameFromPath(w http.ResponseWriter, r *http.Request) (string, bool) {
-	name := strings.TrimSpace(r.PathValue("name"))
-	if name == "" {
-		netx.WriteBadRequest(w, "Service name is required")
-		return "", false
-	}
-	return name, true
 }

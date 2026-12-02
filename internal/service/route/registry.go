@@ -1,27 +1,21 @@
-// Package route owns route validation, conflict policy, matching, and request
-// dispatch. It resolves transports but does not create or unregister them.
+// Package route owns route validation, conflict policy, matching, access
+// checks, rewrite wrapping and request dispatch. It resolves transports but
+// does not create or unregister them, and delegates the actual serving of a
+// request to the matched transport binding.
 package route
 
 import (
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
-	"os"
-	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 
-	"arupa/internal/auth"
-	"arupa/internal/conf"
+	"arupa/internal/errs"
 	"arupa/internal/netx"
-	"arupa/internal/service/httprewrite"
 	"arupa/internal/service/spec"
 	"arupa/internal/service/transport"
 )
-
-const MaxRequestBody = 8 << 20
 
 type TransportResolver interface {
 	Lookup(owner, id string) (*transport.Binding, bool)
@@ -31,6 +25,16 @@ type SocketRegistry interface {
 	Register(owner, routeID string, declaration spec.SocketIORoute, endpoint spec.Endpoint) error
 	Unregister(owner, namespace string)
 	RemoveOwner(owner string)
+}
+
+// Options configures a Registry.
+type Options struct {
+	Transports TransportResolver
+	Socket     SocketRegistry
+	Logger     *slog.Logger
+	// ErrorPage returns the local page path configured for an HTTP status
+	// code, used to redirect browsers on 401 and 404. Nil disables redirects.
+	ErrorPage func(status int) (string, bool)
 }
 
 type routeKey struct {
@@ -58,36 +62,46 @@ type Registry struct {
 	reserved   map[string]string
 	transports TransportResolver
 	socket     SocketRegistry
+	errorPage  func(status int) (string, bool)
 	log        *slog.Logger
 }
 
-func NewRegistry(transports TransportResolver, socket SocketRegistry, log *slog.Logger) *Registry {
+func NewRegistry(opts Options) *Registry {
+	log := opts.Logger
 	if log == nil {
 		log = slog.Default()
+	}
+	errorPage := opts.ErrorPage
+	if errorPage == nil {
+		errorPage = func(int) (string, bool) { return "", false }
 	}
 	return &Registry{
 		byID:       make(map[routeKey]*binding),
 		http:       make(map[httpRouteKey]*binding),
 		reserved:   make(map[string]string),
-		transports: transports,
-		socket:     socket,
+		transports: opts.Transports,
+		socket:     opts.Socket,
+		errorPage:  errorPage,
 		log:        log.With("component", "kernel", "from", "service_route"),
 	}
 }
 
+// Reserve claims kernel-owned HTTP patterns. A pattern ending in "/" reserves
+// its whole subtree, including the path without the trailing slash; any other
+// pattern is reserved exactly.
 func (r *Registry) Reserve(owner string, patterns ...string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, pattern := range patterns {
 		if err := netx.ValidatePathPattern(pattern); err != nil {
-			return fmt.Errorf("invalid reserved route: %w", err)
+			return errs.Wrap(errs.KindInvalid, spec.CodeRouteInvalid, err, "invalid reserved route")
 		}
 		if current, ok := r.reserved[pattern]; ok && current != owner {
-			return fmt.Errorf("path %q is already reserved by %q", pattern, current)
+			return errs.Newf(errs.KindConflict, spec.CodeRouteReserved, "path %q is already reserved by %q", pattern, current)
 		}
 		for key, current := range r.http {
-			if key.pattern == pattern {
-				return fmt.Errorf("path %q is already owned by service %q", pattern, current.owner)
+			if reserves(pattern, key.pattern) {
+				return errs.Newf(errs.KindConflict, spec.CodeRouteConflict, "path %q is already owned by service %q", key.pattern, current.owner)
 			}
 		}
 	}
@@ -97,32 +111,57 @@ func (r *Registry) Reserve(owner string, patterns ...string) error {
 	return nil
 }
 
+// reserves reports whether the reserved pattern blocks pattern.
+func reserves(reserved, pattern string) bool {
+	if pattern == reserved {
+		return true
+	}
+	if !strings.HasSuffix(reserved, "/") {
+		return false
+	}
+	return pattern == strings.TrimSuffix(reserved, "/") || strings.HasPrefix(pattern, reserved)
+}
+
+// reservedBy returns the reserved pattern and owner blocking pattern. The
+// lexicographically smallest match is reported so the result is deterministic.
+func (r *Registry) reservedBy(pattern string) (reserved, owner string, ok bool) {
+	for candidate, candidateOwner := range r.reserved {
+		if !reserves(candidate, pattern) {
+			continue
+		}
+		if !ok || candidate < reserved {
+			reserved, owner, ok = candidate, candidateOwner, true
+		}
+	}
+	return reserved, owner, ok
+}
+
 func (r *Registry) Register(owner string, declaration spec.Route) error {
 	owner = strings.TrimSpace(owner)
 	declaration.ID = strings.TrimSpace(declaration.ID)
 	declaration.TransportID = strings.TrimSpace(declaration.TransportID)
 	if owner == "" {
-		return r.reject(owner, declaration, fmt.Errorf("route owner is required"))
+		return r.reject(owner, declaration, invalid("route owner is required"))
 	}
 	if declaration.ID == "" {
-		return r.reject(owner, declaration, fmt.Errorf("route id is required"))
+		return r.reject(owner, declaration, invalid("route id is required"))
 	}
 	if declaration.TransportID == "" {
-		return r.reject(owner, declaration, fmt.Errorf("route %q transport is required", declaration.ID))
+		return r.reject(owner, declaration, invalidf("route %q transport is required", declaration.ID))
 	}
 	if (declaration.HTTP == nil) == (declaration.SocketIO == nil) {
-		return r.reject(owner, declaration, fmt.Errorf("route %q must contain exactly one route kind", declaration.ID))
+		return r.reject(owner, declaration, invalidf("route %q must contain exactly one route kind", declaration.ID))
 	}
 	resolved, ok := r.transports.Lookup(owner, declaration.TransportID)
 	if !ok {
-		return r.reject(owner, declaration, fmt.Errorf("transport %q is not registered by service %q", declaration.TransportID, owner))
+		return r.reject(owner, declaration, invalidf("transport %q is not registered by service %q", declaration.TransportID, owner))
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	k := routeKey{owner: owner, id: declaration.ID}
 	if _, exists := r.byID[k]; exists {
-		return r.reject(owner, declaration, fmt.Errorf("route id %q is already registered", declaration.ID))
+		return r.reject(owner, declaration, errs.Newf(errs.KindConflict, spec.CodeRouteConflict, "route id %q is already registered", declaration.ID))
 	}
 
 	prepared := &binding{owner: owner, route: declaration, transport: resolved}
@@ -132,13 +171,13 @@ func (r *Registry) Register(owner string, declaration spec.Route) error {
 		}
 	} else {
 		if resolved.Spec().Type != spec.TransportSocketIO {
-			return r.reject(owner, declaration, fmt.Errorf("socket.io route %q requires a socket.io transport", declaration.ID))
+			return r.reject(owner, declaration, invalidf("socket.io route %q requires a socket.io transport", declaration.ID))
 		}
 		if r.socket == nil {
-			return r.reject(owner, declaration, fmt.Errorf("socket.io registry is unavailable"))
+			return r.reject(owner, declaration, errs.New(errs.KindInternal, spec.CodeRouteInvalid, "socket.io registry is unavailable"))
 		}
 		if err := r.socket.Register(owner, declaration.ID, *declaration.SocketIO, resolved.Endpoint()); err != nil {
-			return r.reject(owner, declaration, err)
+			return r.reject(owner, declaration, errs.From(err, errs.KindConflict, spec.CodeRouteConflict))
 		}
 	}
 	r.byID[k] = prepared
@@ -148,38 +187,40 @@ func (r *Registry) Register(owner string, declaration spec.Route) error {
 func (r *Registry) registerHTTPLocked(prepared *binding) error {
 	declaration := *prepared.route.HTTP
 	if err := netx.ValidatePathPattern(declaration.Pattern); err != nil {
-		return r.reject(prepared.owner, prepared.route, fmt.Errorf("invalid http route pattern: %w", err))
+		return r.reject(prepared.owner, prepared.route,
+			errs.Wrap(errs.KindInvalid, spec.CodeRouteInvalid, err, "invalid http route pattern"))
 	}
 	switch prepared.transport.Spec().Type {
 	case spec.TransportHTTP, spec.TransportStatic, spec.TransportProxy:
 	default:
-		return r.reject(prepared.owner, prepared.route, fmt.Errorf("http route %q cannot use %s transport", prepared.route.ID, prepared.transport.Spec().Type))
+		return r.reject(prepared.owner, prepared.route,
+			invalidf("http route %q cannot use %s transport", prepared.route.ID, prepared.transport.Spec().Type))
 	}
 	if declaration.Rewrite != nil {
 		rewrite := *declaration.Rewrite
 		declaration.Rewrite = &rewrite
 		if rewrite.Location && !rewrite.Prefix {
 			return r.reject(prepared.owner, prepared.route,
-				fmt.Errorf("http route %q location rewrite requires prefix rewrite", prepared.route.ID))
+				invalidf("http route %q location rewrite requires prefix rewrite", prepared.route.ID))
 		}
 	}
 	declaration.Method = normalizeMethod(declaration.Method)
 	prepared.route.HTTP = &declaration
-	if owner, reserved := r.reserved[declaration.Pattern]; reserved {
+	if _, owner, reserved := r.reservedBy(declaration.Pattern); reserved {
 		return r.rejectConflict(prepared, nil, "", "reserved", owner,
-			fmt.Errorf("path %q is reserved by %q", declaration.Pattern, owner))
+			errs.Newf(errs.KindConflict, spec.CodeRouteReserved, "path %q is reserved by %q", declaration.Pattern, owner))
 	}
 	if prepared.transport.Spec().Type == spec.TransportStatic {
 		if declaration.Method != "" && declaration.Method != http.MethodGet {
 			return r.reject(prepared.owner, prepared.route,
-				fmt.Errorf("static route %q method must be empty (matches all HTTP methods) or GET; got %q",
+				invalidf("static route %q method must be empty (matches all HTTP methods) or GET; got %q",
 					prepared.route.ID, declaration.Method))
 		}
 		if prepared.transport.StaticDirectory() && !strings.HasSuffix(declaration.Pattern, "/") {
-			return r.reject(prepared.owner, prepared.route, fmt.Errorf("static directory route %q must end with '/'", prepared.route.ID))
+			return r.reject(prepared.owner, prepared.route, invalidf("static directory route %q must end with '/'", prepared.route.ID))
 		}
 		if !prepared.transport.StaticDirectory() && strings.HasSuffix(declaration.Pattern, "/") {
-			return r.reject(prepared.owner, prepared.route, fmt.Errorf("static file route %q must be exact", prepared.route.ID))
+			return r.reject(prepared.owner, prepared.route, invalidf("static file route %q must be exact", prepared.route.ID))
 		}
 	}
 
@@ -189,15 +230,16 @@ func (r *Registry) registerHTTPLocked(prepared *binding) error {
 		}
 		if current.owner != prepared.owner {
 			return r.rejectConflict(prepared, current, key.method, "owner", current.owner,
-				fmt.Errorf("path %q is already owned by service %q", declaration.Pattern, current.owner))
+				errs.Newf(errs.KindConflict, spec.CodeRouteConflict, "path %q is already owned by service %q", declaration.Pattern, current.owner))
 		}
 		if current.transport.Spec().Type == spec.TransportStatic || prepared.transport.Spec().Type == spec.TransportStatic {
 			return r.rejectConflict(prepared, current, key.method, "static", current.owner,
-				fmt.Errorf("static and non-static routes conflict at path %q", declaration.Pattern))
+				errs.Newf(errs.KindConflict, spec.CodeRouteConflict, "static and non-static routes conflict at path %q", declaration.Pattern))
 		}
 		if methodsConflict(key.method, declaration.Method) {
 			return r.rejectConflict(prepared, current, key.method, "method", current.owner,
-				fmt.Errorf("route %s %q conflicts with route %q", formatMethod(declaration.Method), declaration.Pattern, current.route.ID))
+				errs.Newf(errs.KindConflict, spec.CodeRouteConflict, "route %s %q conflicts with route %q",
+					formatMethod(declaration.Method), declaration.Pattern, current.route.ID))
 		}
 	}
 	r.http[httpRouteKey{pattern: declaration.Pattern, method: declaration.Method}] = prepared
@@ -257,7 +299,7 @@ func (r *Registry) Unregister(owner, id string) error {
 	defer r.mu.Unlock()
 	current, ok := r.byID[k]
 	if !ok {
-		return fmt.Errorf("route %q is not registered by service %q", id, owner)
+		return errs.Newf(errs.KindNotFound, spec.CodeRouteNotFound, "route %q is not registered by service %q", id, owner)
 	}
 	r.removeLocked(k, current)
 	return nil
@@ -301,199 +343,10 @@ func (r *Registry) UsesTransport(owner, id string) bool {
 	return false
 }
 
-func (r *Registry) ServeHTTP(w http.ResponseWriter, request *http.Request) {
-	current, matchedPattern, allowed := r.matchHTTP(request.Method, request.URL.Path)
-	if current == nil {
-		if matchedPattern {
-			writeMethodNotAllowed(w, allowed)
-			return
-		}
-		if page, ok := conf.GetPagePath(http.StatusNotFound); ok &&
-			netx.WantsHTMLPage(request) && !netx.RequestPathMatches(request, page) {
-			http.Redirect(w, request, page, http.StatusSeeOther)
-			return
-		}
-		_ = netx.WriteNotFound(w)
-		return
-	}
-	r.serveBinding(current, w, request)
+func invalid(message string) *errs.Error {
+	return errs.New(errs.KindInvalid, spec.CodeRouteInvalid, message)
 }
 
-func (r *Registry) matchHTTP(method, path string) (*binding, bool, []string) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	best := ""
-	for key, current := range r.http {
-		rootMode := netx.RootPathExact
-		if current.transport.Spec().Type == spec.TransportProxy ||
-			current.transport.Spec().Type == spec.TransportStatic && current.transport.StaticDirectory() {
-			rootMode = netx.RootPathSubtree
-		}
-		if netx.MatchPathPattern(path, key.pattern, rootMode) && len(key.pattern) > len(best) {
-			best = key.pattern
-		}
-	}
-	if best == "" {
-		return nil, false, nil
-	}
-	method = normalizeMethod(method)
-	allowedSet := make(map[string]struct{})
-	var wildcard *binding
-	for key, current := range r.http {
-		if key.pattern != best {
-			continue
-		}
-		if key.method == method {
-			return current, true, nil
-		}
-		if key.method == "" {
-			wildcard = current
-		} else {
-			allowedSet[key.method] = struct{}{}
-		}
-	}
-	if wildcard != nil {
-		return wildcard, true, nil
-	}
-	return nil, true, sortedMethods(allowedSet)
-}
-
-func (r *Registry) serveBinding(current *binding, w http.ResponseWriter, request *http.Request) {
-	user := auth.UserFromRequest(request)
-	endpoint := current.transport.Endpoint()
-	if endpoint != nil && writeAccessError(w, request, endpoint.AccessPolicy().Check(user)) {
-		return
-	}
-	if writeAccessError(w, request, current.route.HTTP.Access.Check(user)) {
-		return
-	}
-
-	handler := httprewrite.Handler(
-		current.route.HTTP.Pattern,
-		current.route.HTTP.Rewrite,
-		http.HandlerFunc(func(w http.ResponseWriter, downstream *http.Request) {
-			switch current.transport.Spec().Type {
-			case spec.TransportHTTP:
-				serveRPC(current, w, downstream, user)
-			case spec.TransportStatic:
-				serveStatic(current, w, downstream)
-			case spec.TransportProxy:
-				current.transport.Handler().ServeHTTP(w, downstream)
-			default:
-				_ = netx.WriteError(w, http.StatusBadGateway, "invalid route transport", nil)
-			}
-		}),
-	)
-	handler.ServeHTTP(w, request)
-}
-
-func serveStatic(current *binding, w http.ResponseWriter, request *http.Request) {
-	w = httprewrite.ResponseWriter(w, request)
-	path := current.transport.StaticPath()
-	if current.transport.StaticDirectory() {
-		http.FileServer(http.Dir(path)).ServeHTTP(w, request)
-		return
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		http.NotFound(w, request)
-		return
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		http.NotFound(w, request)
-		return
-	}
-	http.ServeContent(w, request, filepath.Base(path), info.ModTime(), file)
-}
-
-func serveRPC(current *binding, w http.ResponseWriter, request *http.Request, user spec.User) {
-	body, err := io.ReadAll(io.LimitReader(request.Body, MaxRequestBody+1))
-	if err != nil {
-		_ = netx.WriteBadRequest(w, "failed to read request body")
-		return
-	}
-	if len(body) > MaxRequestBody {
-		_ = netx.WritePayloadTooLarge(w, "request body too large")
-		return
-	}
-	headers := request.Header.Clone()
-	httprewrite.SetForwardedPrefix(headers, request)
-	transport.InjectVerifiedIdentity(headers, user)
-	endpoint := current.transport.Endpoint()
-	ctx, cancel := endpoint.CallContext(request.Context())
-	defer cancel()
-	response, err := endpoint.Connection().HandleHTTP(ctx, &spec.HTTPRequest{
-		RouteID: current.route.ID, RoutePattern: current.route.HTTP.Pattern,
-		Method: request.Method, Path: request.URL.Path, Query: request.URL.RawQuery,
-		Headers: headers, Body: body, RemoteAddr: request.RemoteAddr,
-		User: userOrNil(user),
-	})
-	if err != nil {
-		_ = netx.WriteError(w, http.StatusBadGateway, "service handler failed", err)
-		return
-	}
-	responseHeaders := response.Headers.Clone()
-	httprewrite.RewriteResponseHeaders(responseHeaders, request)
-	for name, values := range responseHeaders {
-		for _, value := range values {
-			w.Header().Add(name, value)
-		}
-	}
-	status := response.Status
-	if status == 0 {
-		status = http.StatusOK
-	}
-	w.WriteHeader(status)
-	_, _ = w.Write(response.Body)
-}
-
-func userOrNil(user spec.User) *spec.User {
-	if !user.Authenticated {
-		return nil
-	}
-	return &user
-}
-
-func writeAccessError(w http.ResponseWriter, request *http.Request, decision auth.AccessDecision) bool {
-	if decision == auth.AccessAuthenticationRequired {
-		if page, ok := conf.GetPagePath(http.StatusUnauthorized); ok &&
-			netx.WantsHTMLPage(request) && !netx.RequestPathMatches(request, page) {
-			http.Redirect(w, request, page, http.StatusSeeOther)
-			return true
-		}
-	}
-	return auth.WriteAccessError(w, decision)
-}
-
-func normalizeMethod(method string) string {
-	return strings.ToUpper(strings.TrimSpace(method))
-}
-
-func methodsConflict(a, b string) bool {
-	return a == b || a == "" || b == ""
-}
-
-func formatMethod(method string) string {
-	if method == "" {
-		return "ANY"
-	}
-	return method
-}
-
-func sortedMethods(methods map[string]struct{}) []string {
-	out := make([]string, 0, len(methods))
-	for method := range methods {
-		out = append(out, method)
-	}
-	sort.Strings(out)
-	return out
-}
-
-func writeMethodNotAllowed(w http.ResponseWriter, allowed []string) {
-	if len(allowed) > 0 {
-		w.Header().Set("Allow", strings.Join(allowed, ", "))
-	}
-	_ = netx.WriteMethodNotAllowed(w)
+func invalidf(format string, args ...any) *errs.Error {
+	return errs.New(errs.KindInvalid, spec.CodeRouteInvalid, fmt.Sprintf(format, args...))
 }

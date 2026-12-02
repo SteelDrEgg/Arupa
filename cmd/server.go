@@ -11,10 +11,12 @@ import (
 	"syscall"
 	"time"
 
+	"arupa/internal/admin"
 	"arupa/internal/auth"
 	"arupa/internal/conf"
 	"arupa/internal/netx"
 	"arupa/internal/service"
+	"arupa/internal/service/spec"
 	"arupa/internal/web"
 )
 
@@ -30,39 +32,31 @@ func runServer(logger *slog.Logger) (runErr error) {
 
 	listen := conf.GetListen()
 	tlsEnabled := conf.GetTLS()
-	applied := web.AppliedConfig{
+	applied := admin.Applied{
 		Listen: listen,
 		TLS:    tlsEnabled,
 		Log:    conf.GetLog(),
 	}
 
 	sm, err := service.NewManager(service.Options{
-		Mux:    mux,
-		Socket: socketServer,
-		Logger: logger,
-		ReservedHTTP: []string{
-			"/socket.io/",
-			"/api/login", "/api/logout", "/api/check-auth",
-			"/api/user", "/api/user/",
-			"/api/group", "/api/group/",
-			"/api/page", "/api/page/",
-			"/api/access",
-			"/api/log/", "/api/network/",
-			"/api/service", "/api/service/",
-			"/api/kernel/",
-		},
+		Mux:          mux,
+		Socket:       socketServer,
+		Logger:       logger,
+		ReservedHTTP: web.ReservedHTTP(),
 	})
 	if err != nil {
 		return err
 	}
 	defer func() { runErr = errors.Join(runErr, sm.Close()) }()
-	web.StartConfig(mux, applied)
-	web.StartService(mux, sm)
+	management := admin.New(sm, applied)
+	web.StartConfig(mux, management)
+	web.StartService(mux, management)
 
 	reloadConfig := func() error {
 		return conf.Reload()
 	}
 	web.StartKernel(mux, version, reloadConfig)
+	web.StartAPIFallback(mux)
 
 	if err := sm.LoadConfigured(); err != nil {
 		serverLog.Error("failed to start configured services", "err", err)
@@ -76,7 +70,7 @@ func runServer(logger *slog.Logger) (runErr error) {
 			"auto_start", entry.Config.AutoStart(),
 			"package", entry.PackagePath,
 		}
-		if entry.Type == "grpc" {
+		if entry.Type == spec.ServiceTypeGRPC {
 			logArgs = append(logArgs, "run_as_user", entry.Config.RunAsUser)
 		}
 		serverLog.Info("discovered service", logArgs...)

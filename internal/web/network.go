@@ -2,8 +2,8 @@ package web
 
 import (
 	"net/http"
-	"strings"
 
+	"arupa/internal/admin"
 	"arupa/internal/conf"
 	"arupa/internal/netx"
 )
@@ -16,59 +16,44 @@ type tlsRequest struct {
 	TLS *bool `json:"tls"`
 }
 
-func startNetworkConfig(mux *http.ServeMux, applied AppliedConfig) {
+func startNetworkConfig(mux *http.ServeMux, a *admin.Admin) {
 	mux.HandleFunc("GET /api/network/listen", management(conf.APICapabilityNetwork, func(w http.ResponseWriter, _ *http.Request) {
-		writeListen(w, applied.Listen, "Listen address fetched")
+		writeSetting(w, "Listen address fetched", "listen", a.Listen())
 	}))
 	mux.HandleFunc("PATCH /api/network/listen", management(conf.APICapabilityNetwork, func(w http.ResponseWriter, r *http.Request) {
 		var request listenRequest
 		if !decodeRequest(w, r, &request) {
 			return
 		}
-		request.Listen = strings.TrimSpace(request.Listen)
-		if request.Listen == "" {
-			_ = netx.WriteBadRequest(w, "listen is required")
+		setting, err := a.SetListen(request.Listen)
+		if err != nil {
+			fail(w, err)
 			return
 		}
-		if err := conf.Update(conf.Set(conf.JoinPath(string(conf.ConfigFieldListen)), request.Listen)); err != nil {
-			_ = netx.WriteInternalServerError(w, "Failed to update listen address", err)
-			return
-		}
-		writeListen(w, applied.Listen, "Listen address updated")
+		writeSetting(w, "Listen address updated", "listen", setting)
 	}))
 
 	mux.HandleFunc("GET /api/network/tls", management(conf.APICapabilityNetwork, func(w http.ResponseWriter, _ *http.Request) {
-		writeTLS(w, applied.TLS, "TLS setting fetched")
+		writeSetting(w, "TLS setting fetched", "tls", a.TLS())
 	}))
 	mux.HandleFunc("PATCH /api/network/tls", management(conf.APICapabilityNetwork, func(w http.ResponseWriter, r *http.Request) {
 		var request tlsRequest
 		if !decodeRequest(w, r, &request) {
 			return
 		}
-		if request.TLS == nil {
-			_ = netx.WriteBadRequest(w, "tls is required and cannot be null")
+		setting, err := a.SetTLS(request.TLS)
+		if err != nil {
+			fail(w, err)
 			return
 		}
-		if err := conf.Update(conf.Set(conf.JoinPath(string(conf.ConfigFieldTLS)), *request.TLS)); err != nil {
-			_ = netx.WriteInternalServerError(w, "Failed to update TLS", err)
-			return
-		}
-		writeTLS(w, applied.TLS, "TLS setting updated")
+		writeSetting(w, "TLS setting updated", "tls", setting)
 	}))
 }
 
-func writeListen(w http.ResponseWriter, applied, message string) {
-	current := conf.GetListen()
+// writeSetting writes {<key>: value, requires_restart} as a success response.
+func writeSetting[T any](w http.ResponseWriter, message, key string, setting admin.Setting[T]) {
 	_ = netx.WriteSuccess(w, message, map[string]any{
-		"listen":           current,
-		"requires_restart": current != applied,
-	})
-}
-
-func writeTLS(w http.ResponseWriter, applied bool, message string) {
-	current := conf.GetTLS()
-	_ = netx.WriteSuccess(w, message, map[string]any{
-		"tls":              current,
-		"requires_restart": current != applied,
+		key:                setting.Value,
+		"requires_restart": setting.RequiresRestart,
 	})
 }

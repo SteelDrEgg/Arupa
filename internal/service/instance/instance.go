@@ -7,14 +7,13 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"arupa/internal/auth"
 	"arupa/internal/service/spec"
 )
 
 type Options struct {
 	Connection          spec.Conn
 	Record              *spec.ServiceRecord
-	Access              func() auth.AccessPolicy
+	Access              func() spec.AccessPolicy
 	CloseBackend        func() error
 	CloseBackendContext func(context.Context) error
 	Done                <-chan struct{}
@@ -33,7 +32,7 @@ type Instance struct {
 	recordMu sync.Mutex
 	record   *spec.ServiceRecord
 
-	access func() auth.AccessPolicy
+	access func() spec.AccessPolicy
 
 	lifecycle context.Context
 	cancel    context.CancelFunc
@@ -73,12 +72,12 @@ func (i *Instance) Connection() spec.Conn {
 	return i.conn
 }
 
-func (i *Instance) AccessPolicy() auth.AccessPolicy {
+func (i *Instance) AccessPolicy() spec.AccessPolicy {
 	if i == nil || i.access == nil {
-		return auth.AccessPolicy{}
+		return spec.AccessPolicy{}
 	}
 	access := i.access()
-	return auth.AccessPolicy{
+	return spec.AccessPolicy{
 		RequireAuth: access.RequireAuth,
 		Groups:      append([]string(nil), access.Groups...),
 	}

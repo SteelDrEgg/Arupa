@@ -2,9 +2,9 @@ package web
 
 import (
 	"net/http"
-	"sort"
 	"strings"
 
+	"arupa/internal/admin"
 	"arupa/internal/conf"
 	"arupa/internal/netx"
 )
@@ -18,71 +18,42 @@ type groupPutRequest struct {
 	Users *[]string `json:"users"`
 }
 
-func startGroupConfig(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/group", management(conf.APICapabilityGroup, handleGroups))
-	mux.HandleFunc("GET /api/group/{name}", management(conf.APICapabilityGroup, handleGroup))
-	mux.HandleFunc("PUT /api/group/{name}", management(conf.APICapabilityGroup, handlePutGroup))
-	mux.HandleFunc("DELETE /api/group/{name}", management(conf.APICapabilityGroup, handleDeleteGroup))
-}
-
-func handleGroups(w http.ResponseWriter, _ *http.Request) {
-	configured := conf.GetGroups()
-	names := make([]string, 0, len(configured))
-	for name := range configured {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-
-	groups := make([]groupView, 0, len(names))
-	for _, name := range names {
-		groups = append(groups, groupView{Name: name, Users: configured[name]})
-	}
-	_ = netx.WriteSuccess(w, "Groups fetched", map[string]any{"groups": groups})
-}
-
-func handleGroup(w http.ResponseWriter, r *http.Request) {
-	name := strings.TrimSpace(r.PathValue("name"))
-	users, ok := conf.GetGroups()[name]
-	if !ok {
-		_ = netx.WriteNotFound(w)
-		return
-	}
-	_ = netx.WriteSuccess(w, "Group fetched", groupView{Name: name, Users: users})
-}
-
-func handlePutGroup(w http.ResponseWriter, r *http.Request) {
-	name := strings.TrimSpace(r.PathValue("name"))
-	if name == "" {
-		_ = netx.WriteBadRequest(w, "Group name is required")
-		return
-	}
-	var request groupPutRequest
-	if !decodeRequest(w, r, &request) {
-		return
-	}
-	if request.Users == nil {
-		_ = netx.WriteBadRequest(w, "users is required and cannot be null")
-		return
-	}
-	if err := conf.Update(conf.Set(
-		conf.JoinPath(string(conf.ConfigFieldGroups), name),
-		append([]string(nil), (*request.Users)...),
-	)); err != nil {
-		_ = netx.WriteInternalServerError(w, "Failed to update group", err)
-		return
-	}
-	_ = netx.WriteSuccess(w, "Group updated", groupView{Name: name, Users: *request.Users})
-}
-
-func handleDeleteGroup(w http.ResponseWriter, r *http.Request) {
-	name := strings.TrimSpace(r.PathValue("name"))
-	if name == "" {
-		_ = netx.WriteBadRequest(w, "Group name is required")
-		return
-	}
-	if err := conf.Update(conf.Remove(conf.JoinPath(string(conf.ConfigFieldGroups), name))); err != nil {
-		_ = netx.WriteInternalServerError(w, "Failed to delete group", err)
-		return
-	}
-	_ = netx.WriteSuccess(w, "Group deleted", map[string]string{"name": name})
+func startGroupConfig(mux *http.ServeMux, a *admin.Admin) {
+	mux.HandleFunc("GET /api/group", management(conf.APICapabilityGroup, func(w http.ResponseWriter, _ *http.Request) {
+		groups := a.Groups()
+		views := make([]groupView, 0, len(groups))
+		for _, group := range groups {
+			views = append(views, groupView{Name: group.Name, Users: group.Users})
+		}
+		_ = netx.WriteSuccess(w, "Groups fetched", map[string]any{"groups": views})
+	}))
+	mux.HandleFunc("GET /api/group/{name}", management(conf.APICapabilityGroup, func(w http.ResponseWriter, r *http.Request) {
+		group, err := a.Group(strings.TrimSpace(r.PathValue("name")))
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		_ = netx.WriteSuccess(w, "Group fetched", groupView{Name: group.Name, Users: group.Users})
+	}))
+	mux.HandleFunc("PUT /api/group/{name}", management(conf.APICapabilityGroup, func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimSpace(r.PathValue("name"))
+		var request groupPutRequest
+		if !decodeRequest(w, r, &request) {
+			return
+		}
+		group, err := a.PutGroup(name, request.Users)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		_ = netx.WriteSuccess(w, "Group updated", groupView{Name: group.Name, Users: group.Users})
+	}))
+	mux.HandleFunc("DELETE /api/group/{name}", management(conf.APICapabilityGroup, func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimSpace(r.PathValue("name"))
+		if err := a.DeleteGroup(name); err != nil {
+			fail(w, err)
+			return
+		}
+		_ = netx.WriteSuccess(w, "Group deleted", map[string]string{"name": name})
+	}))
 }

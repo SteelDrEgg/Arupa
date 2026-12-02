@@ -1,10 +1,13 @@
 package conf
 
 type Config struct {
-	Listen string    `toml:",omitempty"`
-	TLS    bool      `toml:",omitempty"`
-	Log    LogConfig `toml:",omitempty"`
-	API    APIConfig `toml:",omitempty"`
+	Listen string `toml:",omitempty"`
+	// SessionTTL is a Go duration string for the login session lifetime. Empty
+	// selects 24h; any zero duration ("0", "0s") means sessions never expire.
+	SessionTTL string    `toml:",omitempty"`
+	TLS        bool      `toml:",omitempty"`
+	Log        LogConfig `toml:",omitempty"`
+	API        APIConfig `toml:",omitempty"`
 	Auth
 	Route RouteConfig `toml:",omitempty"`
 	ServiceSystem

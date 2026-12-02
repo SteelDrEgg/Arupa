@@ -7,6 +7,7 @@ package transport
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -17,6 +18,7 @@ import (
 	"sync"
 
 	"arupa/internal/auth"
+	"arupa/internal/errs"
 	"arupa/internal/service/httprewrite"
 	"arupa/internal/service/spec"
 )
@@ -54,8 +56,6 @@ type Binding struct {
 func (b *Binding) Owner() string           { return b.owner }
 func (b *Binding) Spec() spec.Transport    { return b.spec }
 func (b *Binding) Endpoint() spec.Endpoint { return b.endpoint }
-func (b *Binding) Handler() http.Handler   { return b.handler }
-func (b *Binding) StaticPath() string      { return b.staticPath }
 func (b *Binding) StaticDirectory() bool   { return b.staticDir }
 func (b *Binding) Close() {
 	if b != nil && b.close != nil {
@@ -77,10 +77,10 @@ func (r *Registry) Register(owner string, declaration spec.Transport, session Se
 	owner = strings.TrimSpace(owner)
 	declaration.ID = strings.TrimSpace(declaration.ID)
 	if owner == "" {
-		return fmt.Errorf("transport owner is required")
+		return errs.New(errs.KindInvalid, spec.CodeTransportInvalid, "transport owner is required")
 	}
 	if declaration.ID == "" {
-		return fmt.Errorf("transport id is required")
+		return errs.New(errs.KindInvalid, spec.CodeTransportInvalid, "transport id is required")
 	}
 
 	binding, err := prepare(owner, declaration, session)
@@ -92,7 +92,7 @@ func (r *Registry) Register(owner string, declaration spec.Transport, session Se
 	if _, exists := r.transports[k]; exists {
 		r.mu.Unlock()
 		binding.Close()
-		return fmt.Errorf("transport %q is already registered", declaration.ID)
+		return errs.Newf(errs.KindConflict, spec.CodeTransportConflict, "transport %q is already registered", declaration.ID)
 	}
 	r.transports[k] = binding
 	r.mu.Unlock()
@@ -106,7 +106,7 @@ func (r *Registry) Unregister(owner, id string) error {
 	binding := r.transports[k]
 	if binding == nil {
 		r.mu.Unlock()
-		return fmt.Errorf("transport %q is not registered by service %q", id, owner)
+		return errs.Newf(errs.KindNotFound, spec.CodeTransportNotFound, "transport %q is not registered by service %q", id, owner)
 	}
 	delete(r.transports, k)
 	r.mu.Unlock()
@@ -141,7 +141,7 @@ func prepare(owner string, declaration spec.Transport, session Session) (*Bindin
 	switch declaration.Type {
 	case spec.TransportHTTP, spec.TransportSocketIO:
 		if session.Endpoint == nil || session.Endpoint.Connection() == nil {
-			return nil, fmt.Errorf("%s transport requires a WASM or gRPC service", declaration.Type)
+			return nil, errs.Newf(errs.KindInvalid, spec.CodeTransportInvalid, "%s transport requires a WASM or gRPC service", declaration.Type)
 		}
 	case spec.TransportStatic:
 		staticPath, isDir, err := resolveStaticSource(session.Root, declaration.StaticSource)
@@ -158,7 +158,7 @@ func prepare(owner string, declaration spec.Transport, session Session) (*Bindin
 		binding.handler = handler
 		binding.close = closeTransport
 	default:
-		return nil, fmt.Errorf("unsupported transport type %q", declaration.Type)
+		return nil, errs.Newf(errs.KindInvalid, spec.CodeTransportInvalid, "unsupported transport type %q", declaration.Type)
 	}
 	return binding, nil
 }
@@ -167,23 +167,23 @@ func resolveStaticSource(root, source string) (string, bool, error) {
 	root = filepath.Clean(root)
 	source = strings.TrimSpace(source)
 	if root == "." || root == "" {
-		return "", false, fmt.Errorf("static transport has no service root")
+		return "", false, invalidTransport("static transport has no service root")
 	}
 	if source == "" || filepath.IsAbs(source) {
-		return "", false, fmt.Errorf("static source must be a relative path")
+		return "", false, invalidTransport("static source must be a relative path")
 	}
 	clean := filepath.Clean(source)
 	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
-		return "", false, fmt.Errorf("static source escapes the service root")
+		return "", false, invalidTransport("static source escapes the service root")
 	}
 	path := filepath.Join(root, clean)
 	rel, err := filepath.Rel(root, path)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", false, fmt.Errorf("static source escapes the service root")
+		return "", false, invalidTransport("static source escapes the service root")
 	}
 	info, err := os.Stat(path)
 	if err != nil {
-		return "", false, fmt.Errorf("stat static source %q: %w", source, err)
+		return "", false, errs.Wrap(errs.KindInvalid, spec.CodeTransportInvalid, err, fmt.Sprintf("stat static source %q", source))
 	}
 	return path, info.IsDir(), nil
 }
@@ -192,14 +192,14 @@ func resolveStaticSource(root, source string) (string, bool, error) {
 // cleanup function for unregister and service shutdown.
 func NewProxyHandler(target *spec.ProxyTarget, inherited map[string]string) (http.Handler, func(), error) {
 	if target == nil {
-		return nil, nil, fmt.Errorf("proxy target is required")
+		return nil, nil, invalidTransport("proxy target is required")
 	}
 	scheme := strings.ToLower(strings.TrimSpace(target.Scheme))
 	if scheme == "" {
 		scheme = "http"
 	}
 	if scheme != "http" && scheme != "https" {
-		return nil, nil, fmt.Errorf("proxy scheme must be http or https")
+		return nil, nil, invalidTransport("proxy scheme must be http or https")
 	}
 
 	address := strings.TrimSpace(target.Address)
@@ -213,23 +213,23 @@ func NewProxyHandler(target *spec.ProxyTarget, inherited map[string]string) (htt
 		}
 		address = inherited[id]
 		if address == "" {
-			return nil, nil, fmt.Errorf("inherited listener %q is unavailable", id)
+			return nil, nil, errs.Newf(errs.KindInvalid, spec.CodeTransportInvalid, "inherited listener %q is unavailable", id)
 		}
 		upstream.Host = "service"
 		httpTransport.DialContext = unixDialer(address)
 	case spec.ProxyUnix:
 		if !filepath.IsAbs(address) {
-			return nil, nil, fmt.Errorf("unix proxy address must be absolute")
+			return nil, nil, invalidTransport("unix proxy address must be absolute")
 		}
 		upstream.Host = "service"
 		httpTransport.DialContext = unixDialer(address)
 	case spec.ProxyTCP:
 		if address == "" {
-			return nil, nil, fmt.Errorf("tcp proxy address is required")
+			return nil, nil, invalidTransport("tcp proxy address is required")
 		}
 		upstream.Host = address
 	default:
-		return nil, nil, fmt.Errorf("unsupported proxy network %q", target.Network)
+		return nil, nil, errs.Newf(errs.KindInvalid, spec.CodeTransportInvalid, "unsupported proxy network %q", target.Network)
 	}
 
 	proxy := &httputil.ReverseProxy{
@@ -246,8 +246,11 @@ func NewProxyHandler(target *spec.ProxyTarget, inherited map[string]string) (htt
 			httprewrite.RewriteResponseHeaders(response.Header, response.Request)
 			return nil
 		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			http.Error(w, "bad gateway: "+err.Error(), http.StatusBadGateway)
+		// The upstream error can name socket paths or addresses, so it is
+		// logged and the client only sees a fixed body.
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			slog.Default().Warn("proxy upstream failed", "component", "kernel", "from", "proxy", "path", r.URL.Path, "err", err)
+			http.Error(w, "bad gateway", http.StatusBadGateway)
 		},
 	}
 	return proxy, httpTransport.CloseIdleConnections, nil
@@ -277,13 +280,6 @@ func InjectVerifiedIdentity(headers http.Header, user spec.User) {
 	}
 }
 
-func CloneStrings(in map[string]string) map[string]string {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(in))
-	for k, value := range in {
-		out[k] = value
-	}
-	return out
+func invalidTransport(message string) *errs.Error {
+	return errs.New(errs.KindInvalid, spec.CodeTransportInvalid, message)
 }

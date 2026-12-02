@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"arupa/internal/auth"
+	"arupa/internal/errs"
 	"arupa/internal/netx"
 )
 
@@ -19,11 +20,11 @@ func StartKernel(mux *http.ServeMux, version string, reload func() error) {
 
 	mux.HandleFunc("POST /api/kernel/reload", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
 		if reload == nil {
-			_ = netx.WriteInternalServerError(w, "Configuration reload is unavailable", nil)
+			_ = netx.WriteErr(w, errs.New(errs.KindUnavailable, "kernel.reload_unavailable", "configuration reload is unavailable"), errs.KindInternal)
 			return
 		}
 		if err := reload(); err != nil {
-			_ = netx.WriteInternalServerError(w, "Failed to reload configuration", err)
+			_ = netx.WriteErr(w, err, errs.KindInternal)
 			return
 		}
 
